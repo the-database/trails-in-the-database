@@ -99,6 +99,19 @@ Celceta is a retelling of Ys IV, hence id 4.
 python 4-celceta-extractscripts-database.py   # -> celceta.sql, celceta-places.sql, celceta-game.sql
 ```
 
+Portraits: a dialogue box with a portrait opens with a face code, and the
+image is `visual/f_<code>.itp` (raw 32-bit pixels). `ys-portraits.py`
+converts them to 320x320 WebP with ImageMagick (`magick` on the PATH, or
+`MAGICK`); the extractor names them in `pc_icon_html` with class `itp-ys`.
+Copy `itp/4/` to the site root:
+
+```
+python ys-portraits.py celceta   # -> itp/4/f_<code>.webp (254 files, about 4 MB; takes a few minutes)
+```
+
+About half the rows have one: the party and the named characters, as in the
+game. Adol's lines, narration and minor characters have none.
+
 ## Ys V: Lost Kefin, Kingdom of Sand (game 5)
 
 The Japanese is the Super Famicom cartridge; the English is the Aeon Genesis

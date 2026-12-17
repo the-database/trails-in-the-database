@@ -26,6 +26,11 @@ speaker's own name, ' ' shows none). Dialogue choices (0x8036) are left out,
 as in the Ys VIII and Trails extractors. The party's handles aren't in any
 map file, so their names are in PARTY. `UNDEF` is narration.
 
+A box with a portrait opens with a face code, `#<face>F` (the same in both
+languages), and the portrait is `visual/f_<face>.itp`. `ys-portraits.py
+celceta` converts those to `itp/4/f_<face>.webp`, which pc_icon_html names;
+boxes without a code (minor characters, narration) have none, as in the game.
+
 Writes celceta.sql, celceta-places.sql and celceta-game.sql to the current
 directory.
 """
@@ -64,6 +69,8 @@ PARTY = {
 
 # Text codes: #<n>F face, #<n>C colour, #<n>V voice, #<n>S size, ... A
 # reading is `base#<n>Rreading#R`, base being the kanji just before it.
+FACE_RE = re.compile(r'#(\d{5})F')
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
 RUBY_RE = re.compile(r'([\u3400-\u9fff々〆ヶ]+)#\d+R([^#]*)#R')
 CODE_RE = re.compile(r'#-?\d*[A-Za-z]')
 RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '\x01', '\x02', '\x03'
@@ -126,9 +133,9 @@ def clean_line(s):
 
 
 def parse_script(path):
-    """Dialogue of one script as (scene, speaker code, lines, name override):
-    scene is the function's index; override is None, or the name 0x803f set
-    ('' for none shown)."""
+    """Dialogue of one script as (scene, speaker code, lines, name override,
+    face): scene is the function's index; override is None, or the name 0x803f
+    set ('' for none shown); face is the box's face code, or None."""
     data = path.read_bytes()
     out = []
     for scene, (_name, off, size) in enumerate(functions(data)):
@@ -138,11 +145,14 @@ def parse_script(path):
                 name = args[0]
                 override = None if name == '' else name.strip(' \u3000')
             elif op == OP_TALK and args:
-                lines = [clean_line(a) for a in args[1:] if isinstance(a, str)]
-                out.append((scene, args[0], [x for x in lines if x], override))
+                raw = [a for a in args[1:] if isinstance(a, str)]
+                face = FACE_RE.search(''.join(raw))
+                lines = [clean_line(a) for a in raw]
+                out.append((scene, args[0], [x for x in lines if x], override,
+                            face and face.group(1)))
             elif op == OP_FLOAT:
                 lines = [clean_line(a) for a in args if isinstance(a, str)]
-                out.append((scene, 'UNDEF', [x for x in lines if x], None))
+                out.append((scene, 'UNDEF', [x for x in lines if x], None, None))
     return out
 
 
@@ -280,12 +290,13 @@ def main():
     # English words, to tell split words from compounds.
     words = set()
     for d in scripts['en'].values():
-        for _, _, lines, _ in d:
+        for _, _, lines, _, _ in d:
             for line in lines:
                 words.update(w.lower() for w in WORD_RE.findall(line))
 
     stats = collections.Counter()
     unknown = collections.Counter()
+    faces = set()
     rows = []
     for stem in stems:
         jp_d, en_d = scripts['ja'][stem], scripts['en'][stem]
@@ -303,10 +314,17 @@ def main():
             eng = speaker(code, e[3], 'en', stem)
             if not (jpn and eng) and code not in NARRATION and j[3] is None:
                 unknown[code] += 1
+            icon = ''
+            face = j[4] or e[4]
+            if face and (ROOT / 'visual' / f'f_{face}.itp').exists():
+                icon = PORTRAIT_HTML.format(game=GAME_ID, face=face)
+                faces.add(face)
+            elif face:
+                stats['faces with no image'] += 1
             row += 1
             rows.append((GAME_ID, stem, scene, row, eng, render(e[2], False, words),
                          render(e[2], True), jpn, render(j[2], False), render(j[2], True),
-                         '', ''))
+                         '', icon))
         stats['files'] += bool(row)
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
@@ -342,6 +360,8 @@ def main():
           f'{len(places) - 1} place rows', file=err)
     print(f'rows with no English: {stats["no English"]}; with no Japanese: '
           f'{stats["no Japanese"]}; with leftover codes: {stats["leftover codes"]}', file=err)
+    print(f'rows with a portrait: {sum(bool(r[11]) for r in rows)} ({len(faces)} faces); '
+          f'face codes with no image: {stats["faces with no image"]}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
 
