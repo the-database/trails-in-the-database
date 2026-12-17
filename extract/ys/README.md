@@ -144,6 +144,21 @@ It prints coverage to stderr: rows, strings with no translation, and speakers
 it could not name. Lines spoken by `LEADER` (the character the player
 controls) stay unnamed unless voiced.
 
+## Ys IX: Monstrum Nox (game 9)
+
+Reads the Steam install directly (`YS9_DIR`): Japanese from `script/` and
+`text/`, English from `script_en/` and `text_en/`:
+
+```
+python 9-ys9-extractscripts-database.py   # -> ys9.sql, ys9-places.sql, ys9-game.sql
+```
+
+The scripts are Celceta's compiled format with three small changes (the
+docstring lists them); both languages have the same dialogue commands in the
+same order. Active Voice is one more file, `active_voice`, read from
+compressed tables the extractor decompresses itself. About 3% of spoken
+lines have no speaker, mostly the townsfolk's shared remarks.
+
 ## Ys X: Proud Nordics (game 10)
 
 Ys X runs on the Kuro engine, like Trails through Daybreak, so its scripts
@@ -186,7 +201,7 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 
 Then load each game (game row first: `script` and `file` reference it; the
 other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
-`felghana*.sql`, `ys1*.sql`, `ys2*.sql`, `ys6*.sql` and `ys7*.sql`)
+`felghana*.sql`, `ys1*.sql`, `ys2*.sql`, `ys6*.sql`, `ys7*.sql` and `ys9*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
