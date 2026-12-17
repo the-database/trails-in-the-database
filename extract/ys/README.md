@@ -160,6 +160,18 @@ list; the docstring has the order. NPCs often have a personal name in
 English and a description in Japanese ("Michael Wootton" / 熱心な学者), as in
 the game.
 
+Portraits work as Celceta's: the box's face code names `visual/f_<code>.itp`,
+here compressed 8-bit images (ITP 1004) that `ys-portraits.py` decodes
+itself (its docstring describes the format). It crops them to frame the
+faces as Celceta's are. Copy `itp/7/` to the site root:
+
+```
+python ys-portraits.py ys7   # -> itp/7/f_<code>.webp (178 files; takes a few minutes)
+```
+
+Half the rows have one: the party and the named characters. Adol's lines,
+narration and the townsfolk have none.
+
 ## Ys VIII: Lacrimosa of Dana (game 8)
 
 `8-ys8-extractscripts-database.py` reads the Steam install directly: Ys VIII

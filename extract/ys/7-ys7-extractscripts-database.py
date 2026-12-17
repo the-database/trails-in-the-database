@@ -34,6 +34,11 @@ box points at, named by the script's map, else by the map in the function's
 name (mp1206_talk_..), else for named characters (Tear) by any map. Boxes
 pointing at Adol or no one without a face are narration.
 
+The face code's five digits also name the box's portrait,
+`visual/f_<digits>.itp`; `ys-portraits.py ys7` converts those to
+`itp/7/f_<digits>.webp`, which pc_icon_html names. Boxes without a code
+have none, as in the game.
+
 A file is a script (`mp_1206`), its scenes the script's functions; its place
 is the map's. The ending's narration is in rows 700000000 and up that no
 script names; it is one more file, `ending`.
@@ -69,6 +74,8 @@ ENDING = 'ending'
 GENERIC_HANDLE_RE = re.compile(r'^(ev)?c\d+[a-z]?$')
 REF_RE = re.compile(r'^@(\d+)$')
 FACE_RE = re.compile(r'#(\d{3})\d{2}F')
+FACE_CODE_RE = re.compile(r'#(\d{5})F')
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
 FUNC_MAP_RE = re.compile(r'^mp(\d{4})_')
 ARG_NPC_RE = re.compile(r'^\s*NPC\s+"([^"]+)"\s+"@(\d+)"')
 ARG_PLACE_RE = re.compile(r'\[MAP_SET\][^\[]*?^\s*"@(\d+)"', re.M | re.S)
@@ -213,6 +220,14 @@ def face(script, box_refs):
     return int(m.group(1)) if m else None
 
 
+def portrait(script, box_refs):
+    """The box's pc_icon_html: its face's portrait, if there is one."""
+    m = FACE_CODE_RE.search(''.join(text_of(script, r) for r in box_refs))
+    if m and (ROOT / 'visual' / f'f_{m.group(1)}.itp').exists():
+        return PORTRAIT_HTML.format(game=GAME_ID, face=m.group(1))
+    return ''
+
+
 def join_search(lines, words):
     """One line of search text, rejoining a word split across lines when the
     whole word occurs elsewhere (`enthu-` `siasm`)."""
@@ -323,10 +338,11 @@ def main():
             named = override is not None and text_of(texts['ja'][0], override) != ''
             if handle is not None and handle.upper() not in NARRATION and not named and not (eng and jpn):
                 unknown[handle] += 1
+            icon = portrait(texts['ja'][0], box_refs) if handle is not None else ''
             row += 1
             rows.append((GAME_ID, stem, scene, row, eng, render(en_lines, False, words),
                          render(en_lines, True), jpn, render(jp_lines, False),
-                         render(jp_lines, True), '', ''))
+                         render(jp_lines, True), '', icon))
         stats['files'] += bool(row)
 
     # The ending's narration, which no script names.
@@ -350,6 +366,7 @@ def main():
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
         stats['no speaker'] += not r[4]
+        stats['portraits'] += bool(r[11])
         stats['leftover codes'] += bool(re.search(r'#-?\d*[A-Za-z]|\\n', r[5] + r[8]))
         out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
     Path('ys7.sql').write_text(''.join(out), encoding='utf-8')
@@ -375,6 +392,7 @@ def main():
     print(f'rows with no English: {stats["no English"]}; with no Japanese: {stats["no Japanese"]}; '
           f'with no speaker: {stats["no speaker"]}; with leftover codes: {stats["leftover codes"]}',
           file=err)
+    print(f'rows with a portrait: {stats["portraits"]}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}', file=err)
 
 
