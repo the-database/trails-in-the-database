@@ -32,6 +32,12 @@ font) are dropped. Japanese Roo speech is a letter cipher, `<ext:12>` = a
 item messages and the system notices of SKIP_FILE_RE's scripts are left out.
 Place names exist only in the English program, so there are none.
 
+Window_Msg's face argument (-1 for none) picks the portrait: an animation
+of the speaker's `ani/f_<digits of the cast code>.aia` (f_800 for
+CAST_M800). `ys-portraits.py origin` converts those to
+`itp/0/f_<digits>_<face>.webp`; run it first, in the same directory, and
+pc_icon_html names the ones it wrote.
+
 Writes origin.sql, origin-places.sql (no rows) and origin-game.sql to the
 current directory.
 """
@@ -67,6 +73,9 @@ TAG_RE = re.compile(r'<[^>]*>')
 EXT_RE = re.compile(r'<ext:(\d+)>')
 WHITESPACE_RE = re.compile(r'\s+')
 TALK_FILE_RE = re.compile(r'^talk([cm]\d{3})')
+CAST_CODE_RE = re.compile(r'^CAST_[A-Z](\d{3})$')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
 
 
 # --- Scripts ----------------------------------------------------------------
@@ -124,11 +133,12 @@ def protagonist_regions(code):
 
 
 def messages(path):
-    """Window_Msg calls as (offset, slot, name or None, text)."""
+    """Window_Msg calls as (offset, slot, name or None, text, face)."""
     out = []
     for offset, name, args in disassemble(path):
         if name == 'Window_Msg' and len(args) == 4 and isinstance(args[3], str):
-            out.append((offset, args[0], args[2] if isinstance(args[2], str) else None, args[3]))
+            out.append((offset, args[0], args[2] if isinstance(args[2], str) else None, args[3],
+                        args[1]))
     return out
 
 
@@ -226,8 +236,24 @@ def main():
             return slots[slot]
         return slot if slot < len(casts['en']) else None
 
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py origin here first for portraits', file=err)
+
+    def portrait(cast, face):
+        if cast is None or not isinstance(face, int) or face < 0:
+            return ''
+        m = CAST_CODE_RE.match(casts['ja'][cast][0]) if 0 <= cast < len(casts['ja']) else None
+        if not m:
+            return ''
+        name = f'f_{m.group(1)}_{face:02d}'
+        if not (PORTRAIT_DIR / f'{name}.webp').exists():
+            no_image[name] += 1
+            return ''
+        return PORTRAIT_HTML.format(game=GAME_ID, name=name)
+
     stats = collections.Counter()
     unknown = collections.Counter()
+    no_image = collections.Counter()
     seen_content = set()
     rows = []
     for en_path in sorted((EN_ROOT / 'map').rglob('*.xso')):
@@ -266,10 +292,12 @@ def main():
             if region_cast != last_key:
                 scene += 1
                 last_key = region_cast
+            icon = ''
             if slot == NARRATION_SLOT and e[2] is None:
                 eng = jpn = ''
             else:
                 cast = slot_cast(slot, stem, region_cast)
+                icon = portrait(cast, j[4])
                 eng = e[2].strip() if e[2] else cast_name(cast, 'en')
                 jpn = j[2].strip() if j[2] else cast_name(cast, 'ja')
                 if not eng or not jpn:
@@ -277,7 +305,7 @@ def main():
             row += 1
             rows.append((GAME_ID, fname, scene, row, eng, ' '.join(en_lines),
                          '<br/>'.join(en_lines), jpn, ' '.join(jp_lines),
-                         '<br/>'.join(jp_lines), '', ''))
+                         '<br/>'.join(jp_lines), '', icon))
         stats['files'] += bool(row)
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
@@ -286,6 +314,7 @@ def main():
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
+        stats['portraits'] += bool(r[11])
         stats['leftover markup'] += bool(re.search(r'[<>]|\\n', r[5] + r[8]))
         out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
     Path('origin.sql').write_text(''.join(out), encoding='utf-8')
@@ -304,6 +333,8 @@ def main():
     print(f'rows with no English: {stats["no English"]}; with no Japanese: '
           f'{stats["no Japanese"]}; unpaired: {stats["unpaired"]}; with leftover markup: '
           f'{stats["leftover markup"]}', file=err)
+    print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
+          f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
 

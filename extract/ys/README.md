@@ -31,6 +31,21 @@ the compiled script format, which Felghana and Ys VI share. About 1% of rows
 have no speaker: the protagonist's lines in a branch for "anyone but
 Yunica". There are no place names (they exist only in the English program).
 
+Portraits: each line names a face of its speaker, an image in the
+character's `ani/f_<cast>.aia` in `data.ni`. `ys-portraits.py` reads them
+from the archive itself (`YSO_DIR`, default the Steam folder) and decodes
+them (its docstring describes the format). Run it before the extractor, in
+the same folder: the extractor only names images it finds in `itp/0/`. Copy
+`itp/0/` to the site root:
+
+```
+python ys-portraits.py origin   # -> itp/0/f_<cast>_<face>.webp (220 files; takes a few minutes)
+python 0-origin-extractscripts-database.py
+```
+
+About three rows in four have one. Narration, Eolia's voice and the Roo have
+none.
+
 ## Ys I Chronicles (game 1)
 
 The Steam "Ys I & II Chronicles+" has no Japanese, so the Japanese comes from

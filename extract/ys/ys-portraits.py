@@ -3,8 +3,9 @@ column (`script.pc_icon_html`).
 
     python ys-portraits.py celceta    # -> itp/4/f_<face>.webp
     python ys-portraits.py ys7        # -> itp/7/f_<face>.webp
+    python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
 
-In both games a dialogue box with a portrait opens with a face code,
+In Celceta and Ys SEVEN a dialogue box with a portrait opens with a face code,
 `#<face>F`: three digits for the character, two for the expression
 (`#00100F` is Celceta's Duren, `#00109F` one of his expressions), and the
 portrait is `visual/f_<face>.itp` in the Steam install. Each is cropped to a
@@ -24,6 +25,28 @@ are stored in 16x8 tiles, left to right, then top to bottom. The faces are
 crop is a square of 7/8 the edge touching the bottom, which makes them fill
 the frame as Celceta's do. 22 files are one silhouette, which no script
 uses.
+
+Ys Origin (`YSO_DIR`): read from the install's NNI archive,
+`release/data.ni` (the index) and `data.na` (the data). The index is a
+16-byte header ("NNI\\0", u32 entry count, u32 name block size, u32 flags),
+then 16-byte entries (u32 name hash, size, offset in data.na, name offset)
+and the names (cp932), each obscured: its byte i has (k >> 16) & 0xff
+subtracted, k being 0x7C53F961 * 0x3D09^(i + 1) mod 2^32 (as Kyuuhachi's
+nani.py reads it). A name ending in `.z` is zlib data behind u32 CRC and u32
+size. The faces are `ani/f_<cast>.aia`, one per character, named after the
+digits of its cast code (CAST_M800 is Yunica, f_800.aia); Window_Msg's face
+argument is an animation of that file. An AIA file: "AIA\\0", u32 at 0x08
+frame count, 0x0c animation count, 0x24 image data size (the data is the
+file's end); animations of 16 bytes from 0x28 (id, first frame, two 1s);
+then 32-byte frames (u32 data offset, u32 palette index, four floats, u16 x0
+y0 x1 y1 of the image on a 256x256 canvas); then a 256-colour palette (BGRA,
+alpha unused) per frame. Animation k shows frame 2k; frame 2k+1 is empty. An
+image is its rows, each a run of u16 big-endian codes, the top two bits an
+op and the rest a count: 0 that many clear pixels, 1 that many (alpha,
+index) pairs, 2 that many opaque indexes. The faces fill the canvas a little
+less than Celceta's, so the crop is the 232x232 square centred across and 24
+down; they are kept at that size. Unused animations show one yellow
+silhouette, drawn at (15,52)-(242,256); those are skipped.
 
 `freadp`: u32 compressed size (counted after this field), u32 output size,
 u32 chunk count, then chunks, each a u16 length (counting itself), Falcom's
@@ -49,10 +72,17 @@ GAMES = {
     'celceta': {
         'id': 4,
         'dir': Path(os.environ.get('YSC_DIR', STEAM / 'Ys Memories of Celceta')),
+        'resize': True,
     },
     'ys7': {
         'id': 7,
         'dir': Path(os.environ.get('YS7_DIR', STEAM / 'Ys SEVEN')),
+        'resize': True,
+    },
+    'origin': {
+        'id': 0,
+        'dir': Path(os.environ.get('YSO_DIR', STEAM / 'Ys Origin')),
+        'resize': False,
     },
 }
 
@@ -61,7 +91,10 @@ ITP_1004 = 1004
 CELCETA_FRAME = 512     # the square the game shows
 # Ys SEVEN's crop, in 384ths of the image's edge: left, top, edge.
 YS7_CROP = (34, 48, 336)
-SIZE = 320              # output edge, px
+SIZE = 320              # output edge, px, for Celceta and Ys SEVEN
+AIA_CANVAS = 256
+ORIGIN_CROP = (12, 24, 232)  # left, top, edge
+ORIGIN_PLACEHOLDER = (15, 52, 242, 256)
 QUALITY = 85
 MAGICK = os.environ.get('MAGICK', 'magick')
 
@@ -195,7 +228,104 @@ def ys7_face(data):
     return crop(w, rgba, x0, y0, edge)
 
 
-DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
+def itp_faces(game, decode):
+    """(name, (w, h, rgba)) of each `visual/f_*.itp`."""
+    for src in sorted((game['dir'] / 'visual').glob('f_*.itp')):
+        yield src.stem, decode(src.read_bytes())
+
+
+def nni_unobscure(data):
+    out, k = bytearray(), 0x7C53F961
+    for b in data:
+        k = (k * 0x3D09) & 0xFFFFFFFF
+        out.append((b - (k >> 16)) & 0xFF)
+    return out
+
+
+def nni_files(ni_path, prefix):
+    """{name: bytes} of the files under `prefix` in an NNI archive."""
+    ni = ni_path.read_bytes()
+    magic, n, names_size, _flags = struct.unpack_from('<4sIII', ni, 0)
+    if magic != b'NNI\0':
+        raise ValueError(f'{ni_path}: not an NNI index')
+    toc = nni_unobscure(ni[16:16 + n * 16])
+    names = nni_unobscure(ni[16 + n * 16:16 + n * 16 + names_size])
+    out = {}
+    with open(ni_path.with_suffix('.na'), 'rb') as na:
+        for _hash, size, pos, name_pos in struct.iter_unpack('<IIII', toc):
+            name = names[name_pos:names.index(b'\0', name_pos)].decode('cp932')
+            name = name.lower().replace('\\', '/')
+            if not name.startswith(prefix) or not size:
+                continue
+            na.seek(pos)
+            data = na.read(size)
+            if name.endswith('.z'):
+                name = name[:-2]
+                _crc, usize = struct.unpack_from('<II', data, 0)
+                data = zlib.decompress(data[8:])
+                if len(data) != usize:
+                    raise ValueError(f'{name}: bad size')
+            out[name] = data
+    return out
+
+
+def aia_frame(d, frame):
+    """((x0, y0, x1, y1), RGBA bytes of that rectangle) of an AIA frame."""
+    nframes, nanims = struct.unpack_from('<II', d, 8)
+    data_size, = struct.unpack_from('<I', d, 0x24)
+    frames = 0x28 + 16 * nanims
+    offset, pal_index = struct.unpack_from('<II', d, frames + 32 * frame)
+    rect = struct.unpack_from('<4H', d, frames + 32 * frame + 24)
+    pal_at = frames + 32 * nframes + 1024 * (pal_index & 0xFFFF)
+    pal = d[pal_at:pal_at + 1024]
+    colors = [bytes((pal[4 * i + 2], pal[4 * i + 1], pal[4 * i])) for i in range(256)]
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    p = len(d) - data_size + offset
+    out = bytearray()
+    for _ in range(h):
+        x = 0
+        while x < w:
+            code = d[p] << 8 | d[p + 1]
+            p += 2
+            op, n = code >> 14, code & 0x3FFF
+            if op == 0:
+                out += bytes(4 * n)
+            elif op == 1:
+                for _ in range(n):
+                    out += colors[d[p + 1]] + d[p:p + 1]
+                    p += 2
+            elif op == 2:
+                for c in d[p:p + n]:
+                    out += colors[c] + b'\xff'
+                p += n
+            else:
+                raise ValueError(f'unknown AIA op {code:04x}')
+            x += n
+        if x != w:
+            raise ValueError('AIA row overruns its width')
+    return rect, bytes(out)
+
+
+def origin_faces(game, _decode):
+    """(f_<cast>_<face>, (w, h, rgba)) of each face of each character."""
+    files = nni_files(game['dir'] / 'release' / 'data.ni', 'ani/f_')
+    for name, d in sorted(files.items()):
+        cast = name[len('ani/f_'):-len('.aia')]
+        _nframes, nanims = struct.unpack_from('<II', d, 8)
+        for face in range(nanims):
+            (x0, y0, x1, y1), rgba = aia_frame(d, 2 * face)
+            if (x0, y0, x1, y1) == ORIGIN_PLACEHOLDER:
+                continue
+            canvas = bytearray(AIA_CANVAS * AIA_CANVAS * 4)
+            w = x1 - x0
+            for y in range(y1 - y0):
+                at = ((y0 + y) * AIA_CANVAS + x0) * 4
+                canvas[at:at + w * 4] = rgba[y * w * 4:(y + 1) * w * 4]
+            yield f'f_{cast}_{face:02d}', crop(AIA_CANVAS, canvas, *ORIGIN_CROP)
+
+
+DECODERS = {'celceta': celceta_face, 'ys7': ys7_face, 'origin': None}
+SOURCES = {'celceta': itp_faces, 'ys7': itp_faces, 'origin': origin_faces}
 
 
 def png(w, h, rgba):
@@ -208,8 +338,9 @@ def png(w, h, rgba):
             + chunk(b'IEND', b''))
 
 
-def to_webp(png_path, out_path):
-    subprocess.run([MAGICK, str(png_path), '-resize', f'{SIZE}x{SIZE}', '-quality', str(QUALITY),
+def to_webp(png_path, out_path, resize):
+    size = ['-resize', f'{SIZE}x{SIZE}'] if resize else []
+    subprocess.run([MAGICK, str(png_path), *size, '-quality', str(QUALITY),
                     '-define', 'webp:alpha-quality=100', '-define', 'webp:method=6', str(out_path)],
                    check=True)
 
@@ -220,17 +351,16 @@ def main():
     game, decode = GAMES[sys.argv[1]], DECODERS[sys.argv[1]]
     out_dir = Path('itp') / str(game['id'])
     out_dir.mkdir(parents=True, exist_ok=True)
-    sources = sorted((game['dir'] / 'visual').glob('f_*.itp'))
-    total = 0
+    count = total = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for src in sources:
-            w, h, rgba = decode(src.read_bytes())
-            tmp_png = Path(tmp) / f'{src.stem}.png'
+        for name, (w, h, rgba) in SOURCES[sys.argv[1]](game, decode):
+            tmp_png = Path(tmp) / f'{name}.png'
             tmp_png.write_bytes(png(w, h, rgba))
-            out = out_dir / f'{src.stem}.webp'
-            to_webp(tmp_png, out)
+            out = out_dir / f'{name}.webp'
+            to_webp(tmp_png, out, game['resize'])
+            count += 1
             total += out.stat().st_size
-    print(f'{len(sources)} portraits -> {out_dir} ({total / 1e6:.1f} MB)', file=sys.stderr)
+    print(f'{count} portraits -> {out_dir} ({total / 1e6:.1f} MB)', file=sys.stderr)
 
 
 if __name__ == '__main__':
