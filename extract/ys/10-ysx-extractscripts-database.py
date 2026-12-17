@@ -85,7 +85,7 @@ MAYA_SPEAKERS = {
 }
 
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp?v=2"/>'
 FACE_MODEL_RE = re.compile(r'^c(\d{4})_face$')
 # The Raid Captainess is Karja under a helmet: the game's helmeted face.
 FACE_OVERRIDES = {62010: '0011', 62011: '0011'}

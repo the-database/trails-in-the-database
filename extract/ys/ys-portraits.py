@@ -7,13 +7,14 @@ column (`script.pc_icon_html`).
     python ys-portraits.py felghana   # -> itp/3/f_<cast>_<face>.webp
     python ys-portraits.py ys6        # -> itp/6/f_<cast>_<face>.webp
     python ys-portraits.py ys8        # -> itp/8/dr_<name>.webp
+    python ys-portraits.py ys9        # -> itp/9/{f_<face>,ps_<label>,qs_<label>}.webp
     python ys-portraits.py ysx        # -> itp/10/f_<face>.webp
 
 In Celceta and Ys SEVEN a dialogue box with a portrait opens with a face code,
 `#<face>F`: three digits for the character, two for the expression
 (`#00100F` is Celceta's Duren, `#00109F` one of his expressions), and the
 portrait is `visual/f_<face>.itp` in the Steam install. Each is cropped to a
-square and scaled down to SIZE, keeping transparency. Every face of a game
+square, keeping transparency (then saved at SIZE, below). Every face of a game
 gets the same crop, so they keep the same scale, as in the game.
 
 Celceta (`YSC_DIR`): a 12-byte header (u32 0x40108810, u32 width, u32
@@ -49,7 +50,7 @@ image is its rows, each a run of u16 big-endian codes, the top two bits an
 op and the rest a count: 0 that many clear pixels, 1 that many (alpha,
 index) pairs, 2 that many opaque indexes. The faces fill the canvas a little
 less than Celceta's, so the crop is the 232x232 square centred across and 24
-down; they are kept at that size. Unused animations show one yellow
+down. Unused animations show one yellow
 silhouette, drawn at (15,52)-(242,256); those are skipped.
 
 Felghana (`YSF_DIR`) and Ys VI (`YS6_DIR`) have the same archives and an
@@ -60,7 +61,7 @@ animation is one frame (k), with no empty ones. Felghana's faces are
 (56,56)-(200,200): that 144x144 square is the crop. Ys VI's are
 `ani/f<cast>.aia` (no underscore) in `release/data.ni` on a 256x128 canvas,
 each at (56,0)-(200,128); the crop is the 128x128 square centred across.
-Both are kept at that size, which frames the faces as Origin's are.
+These frame the faces as Origin's are.
 
 Ys VIII (`YS8_DIR`) has no dialogue portraits; the faces are cropped from
 the character notebook's drawings, `visual/chara/dr_<name>.itp`, 512x1024
@@ -75,6 +76,16 @@ DDS header (DX10, BC7) for ImageMagick. One crop fits the people (YS8_CROP);
 Little Paro, the parrot, has his own. dr_adol is the castaway village's
 notice board, not a face, and dr_urra2 is Ura unmasked, which would give
 away who Ura is; both are left out.
+
+Ys IX (`YS9_DIR`) is ITP version 5 too, in three sets: the dialogue faces
+`visual/talkface/f_<face>.itp`, 256x256 and kept whole; the character
+notebook's drawings, `visual/topic/person/ps_<label>.itp` (512x1024, the
+figure on a grey card at the top left), cropped by YS9_PS_CROP; and the quest
+notebook's pictures of the people who give quests, `visual/topic/quest/
+qs_<label>.itp` (256x256, a 247x178 picture), cropped by YS9_QS_CROP. Left
+out (YS9_SKIP): the quest pictures of a group, of a role rather than a person,
+of the masked maid without her mask (it would give away who she is), and the
+pictures that serve under more than one name (a disguise).
 
 Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
 `avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
@@ -111,38 +122,35 @@ GAMES = {
     'celceta': {
         'id': 4,
         'dir': Path(os.environ.get('YSC_DIR', STEAM / 'Ys Memories of Celceta')),
-        'resize': True,
     },
     'ys7': {
         'id': 7,
         'dir': Path(os.environ.get('YS7_DIR', STEAM / 'Ys SEVEN')),
-        'resize': True,
     },
     'origin': {
         'id': 0,
         'dir': Path(os.environ.get('YSO_DIR', STEAM / 'Ys Origin')),
-        'resize': False,
     },
     'felghana': {
         'id': 3,
         'dir': Path(os.environ.get('YSF_DIR', STEAM / 'Ys The Oath in Felghana')),
-        'resize': False,
     },
     'ys6': {
         'id': 6,
         'dir': Path(os.environ.get('YS6_DIR', STEAM / 'Ys VI')),
-        'resize': False,
     },
     'ys8': {
         'id': 8,
         'dir': Path(os.environ.get('YS8_DIR', STEAM / 'Ys VIII Lacrimosa of DANA')),
-        'resize': True,
+    },
+    'ys9': {
+        'id': 9,
+        'dir': Path(os.environ.get('YS9_DIR', STEAM / 'Ys IX Monstrum Nox')),
     },
     'ysx': {
         'id': 10,
         'dir': Path(os.environ.get('YSX_TBL', Path.home() / 'Documents' / 'programming' / 'KuroTools'
                                    / 'ysx_extract')) / 'asset' / 'dx11' / 'image',
-        'resize': False,
     },
 }
 
@@ -151,7 +159,6 @@ ITP_1004 = 1004
 CELCETA_FRAME = 512     # the square the game shows
 # Ys SEVEN's crop, in 384ths of the image's edge: left, top, edge.
 YS7_CROP = (34, 48, 336)
-SIZE = 320              # output edge, px, for Celceta and Ys SEVEN
 # The AIA games: archive, face file name, crop (left, top, edge) of the
 # canvas, and the rectangle of a placeholder image to skip.
 AIA_GAMES = {
@@ -164,12 +171,31 @@ AIA_GAMES = {
 YS8_CROP = (28, 24, 352)
 YS8_CROPS = {'dr_paro': (40, 110, 300)}
 YS8_SKIP = {'dr_adol', 'dr_urra2'}
+# Ys IX: the squares of a notebook drawing and of a quest picture (left,
+# top, edge), the drawings that need another, and the pictures left out.
+YS9_PS_CROP = (60, 20, 300)
+YS9_PS_CROPS = {'ps_xavier': (60, 100, 300)}
+YS9_QS_CROP = (39, 6, 178)
+YS9_SKIP = {
+    'qs_family', 'qs_gunberk',                  # a group
+    'qs_c3200_man',                             # "Coliseum Staff"
+    'qs_silhouette_2',                          # the maid unmasked
+    'qs_c2560_dizarre', 'qs_c2560_egil', 'qs_c2560_roscoff',   # one man, three names
+    'qs_c2530_muchier', 'qs_c2530_tetra',       # one picture, two names
+}
 ITP5_BC7 = 10
 ITP5_TILE = 8           # blocks per tile edge
 # Ys X: the square taken from an avfc band (left, top, edge), and the faces
 # left out.
 YSX_AVFC_CROP = (42, 40, 172)
 YSX_SKIP = {'1200_1'}
+# Every portrait is saved at SIZE square: sharp at 128 CSS px (the site's
+# 8rem cell) up to 4x density. A crop smaller than that goes through a 4x
+# upscaling model first (MANGAJANAI_DIR: a mangajanai CLI folder, its model
+# UPSCALE_MODEL in models/); then each is scaled to SIZE with Mitchell, in
+# sRGB so line art keeps its weight, without the ringing a sharper filter adds.
+SIZE = 512
+UPSCALE_MODEL = '4x_IllustrationJaNai_V3.5detail_HAT_L_aligned_28k_bf16_1x3xHxW_dyn-HW_strong_bf16_op22.onnx'
 QUALITY = 85
 MAGICK = os.environ.get('MAGICK', 'magick')
 
@@ -487,6 +513,18 @@ def ys8_faces(game, _key):
             yield src.stem, (itp5_dds(src.read_bytes()), YS8_CROPS.get(src.stem, YS8_CROP))
 
 
+def ys9_faces(game, _key):
+    """(f_<face> | ps_<label> | qs_<label>, (DDS bytes, crop)) of each talk
+    face, notebook drawing and quest picture."""
+    visual = game['dir'] / 'visual'
+    for folder, pattern, crop, crops in (('talkface', 'f_*.itp', None, {}),
+                                         ('topic/person', 'ps_*.itp', YS9_PS_CROP, YS9_PS_CROPS),
+                                         ('topic/quest', 'qs_*.itp', YS9_QS_CROP, {})):
+        for src in sorted((visual / folder).glob(pattern)):
+            if src.stem not in YS9_SKIP:
+                yield src.stem, (itp5_dds(src.read_bytes()), crops.get(src.stem, crop))
+
+
 def ysx_faces(game, _key):
     """(f_<face>, (image path, crop or None)) of each Ys X face: its tkfc
     image, else a square of its avfc one."""
@@ -501,7 +539,7 @@ def ysx_faces(game, _key):
 DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
 SOURCES = {'celceta': itp_faces, 'ys7': itp_faces,
            'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ys8': ys8_faces,
-           'ysx': ysx_faces}
+           'ys9': ys9_faces, 'ysx': ysx_faces}
 
 
 def png(w, h, rgba):
@@ -514,14 +552,39 @@ def png(w, h, rgba):
             + chunk(b'IEND', b''))
 
 
-def to_webp(png_path, out_path, resize, crop=None):
-    size = ['-resize', f'{SIZE}x{SIZE}'] if resize else []
+def crop_png(src, out_path, crop=None):
+    """The image (or its square crop) as a PNG, at its own size."""
+    args = []
     if crop:
         x, y, edge = crop
-        size = ['-crop', f'{edge}x{edge}+{x}+{y}', '+repage', *size]
-    subprocess.run([MAGICK, str(png_path), *size, '-quality', str(QUALITY),
-                    '-define', 'webp:alpha-quality=100', '-define', 'webp:method=6', str(out_path)],
+        args = ['-crop', f'{edge}x{edge}+{x}+{y}', '+repage']
+    subprocess.run([MAGICK, str(src), *args, str(out_path)], check=True)
+
+
+def png_edge(path):
+    return struct.unpack('>I', path.read_bytes()[16:20])[0]
+
+
+def upscale(pngs, out_dir):
+    """Run the crops through the 4x model, into out_dir (same names)."""
+    folder = os.environ.get('MANGAJANAI_DIR')
+    if not folder:
+        print(f'MANGAJANAI_DIR not set: {len(pngs)} portraits under {SIZE}px are '
+              'scaled up without the model', file=sys.stderr)
+        return
+    folder = Path(folder)
+    exe = folder / ('mangajanai.exe' if os.name == 'nt' else 'mangajanai')
+    subprocess.run([str(exe), *map(str, pngs), '-o', str(out_dir), '--model',
+                    str(folder / 'models' / UPSCALE_MODEL), '--format', 'png', '--no-config',
+                    # Colour as it is: a muted face is not a gray manga page.
+                    '--gray-threshold', '0'],
                    check=True)
+
+
+def to_webp(png_path, out_path):
+    subprocess.run([MAGICK, str(png_path), '-filter', 'Mitchell', '-resize', f'{SIZE}x{SIZE}',
+                    '-quality', str(QUALITY), '-define', 'webp:alpha-quality=100',
+                    '-define', 'webp:method=6', str(out_path)], check=True)
 
 
 def main():
@@ -531,10 +594,13 @@ def main():
     game = GAMES[key]
     out_dir = Path('itp') / str(game['id'])
     out_dir.mkdir(parents=True, exist_ok=True)
-    count = total = 0
+    total = 0
     with tempfile.TemporaryDirectory() as tmp:
+        native, up = Path(tmp) / 'native', Path(tmp) / 'up'
+        native.mkdir()
+        names = []
         for name, image in SOURCES[key](game, key):
-            out = out_dir / f'{name}.webp'
+            out = native / f'{name}.png'
             if isinstance(image[0], (Path, bytes)):
                 # An image ImageMagick reads itself (a DDS file's bytes or a
                 # path), and the square to take.
@@ -542,14 +608,22 @@ def main():
                 if isinstance(src, bytes):
                     src = Path(tmp) / f'{name}.dds'
                     src.write_bytes(image[0])
-                to_webp(src, out, game['resize'], image[1])
+                crop_png(src, out, image[1])
             else:
                 w, h, rgba = image
                 tmp_png = Path(tmp) / f'{name}.png'
                 tmp_png.write_bytes(png(w, h, rgba))
-                to_webp(tmp_png, out, game['resize'])
-            count += 1
+                crop_png(tmp_png, out)
+            names.append(name)
+        small = [native / f'{n}.png' for n in names if png_edge(native / f'{n}.png') < SIZE]
+        if small:
+            upscale(small, up)
+        for name in names:
+            src = up / f'{name}.png'
+            out = out_dir / f'{name}.webp'
+            to_webp(src if src.exists() else native / f'{name}.png', out)
             total += out.stat().st_size
+        count = len(names)
     print(f'{count} portraits -> {out_dir} ({total / 1e6:.1f} MB)', file=sys.stderr)
 
 

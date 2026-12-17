@@ -82,7 +82,7 @@ RUBY_MARK_RE = re.compile(f'{RUBY_OPEN}(.*?){RUBY_SEP}(.*?){RUBY_CLOSE}')
 TAG_RE = re.compile(r'<[^>]*>')
 CAST_CODE_RE = re.compile(r'^CAST_([A-Z])(\d{3})$')
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
 # Cast codes whose face file isn't named after their digits (none here).
 FACE_FILES = {}
 WHITESPACE_RE = re.compile(r'\s+')

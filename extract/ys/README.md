@@ -13,6 +13,17 @@ is the main one is kept apart: the others have `game.remake_of` set to it,
 and `MAIN_VERSION` in the web repo's `src/sites/ys/series.js` names it when
 it isn't the plain number.
 
+## Portraits
+
+`ys-portraits.py <game>` saves every face at 512x512, sharp in the site's
+128px cell up to 4x pixel density (phones). Faces smaller than that go
+through a 4x upscaling model first: set `MANGAJANAI_DIR` to a
+[mangajanai CLI](https://github.com/the-database/MangaJaNaiCLI) folder
+holding `UPSCALE_MODEL` in its `models/`. Without it they are only resized,
+which is blurrier. The extractors link each image as `<name>.webp?v=2`;
+images are cached for a year, so bump the `?v=` in every `PORTRAIT_HTML`
+when the images change.
+
 ## Ys Origin (game 0)
 
 Origin's data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
@@ -260,6 +271,25 @@ docstring lists them); both languages have the same dialogue commands in the
 same order. Active Voice is one more file, `active_voice`, read from
 compressed tables the extractor decompresses itself. About 3% of spoken
 lines have no speaker, mostly the townsfolk's shared remarks.
+
+Portraits: a few boxes name a dialogue face (`visual/talkface/`); a speaker
+who has one keeps it on their other lines, and everyone else takes their
+picture from the character or quest notebook (`visual/topic/`), by the name
+`text/name.csv` gives it. `ys-portraits.py ys9` converts them (`YS9_DIR`, as
+for the extractor); run it before the extractor, in the same folder, and copy
+`itp/9/` to the site root:
+
+```
+python ys-portraits.py ys9   # -> itp/9/{f_<face>,ps_<label>,qs_<label>}.webp (80 files, about 1 MB)
+python 9-ys9-extractscripts-database.py
+```
+
+About five rows in eight have one. The Monstrum and the people behind them
+keep apart: a Monstrum name (White Cat) shows only the Monstrum's face, the
+everyday name (Krysha) only hers, and a line that would put one form's face
+under the other's name gets none. Aliases ("Crimson King", "???"), titled
+names the notebook lists without the title ("Zola the Alchemist"), and most
+townsfolk get none.
 
 ## Ys X: Proud Nordics (game 10)
 

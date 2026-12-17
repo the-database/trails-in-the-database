@@ -70,7 +70,7 @@ PARTY = {
 # Text codes: #<n>F face, #<n>C colour, #<n>V voice, #<n>S size, ... A
 # reading is `base#<n>Rreading#R`, base being the kanji just before it.
 FACE_RE = re.compile(r'#(\d{5})F')
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp?v=2"/>'
 RUBY_RE = re.compile(r'([\u3400-\u9fff々〆ヶ]+)#\d+R([^#]*)#R')
 CODE_RE = re.compile(r'#-?\d*[A-Za-z]')
 RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '\x01', '\x02', '\x03'

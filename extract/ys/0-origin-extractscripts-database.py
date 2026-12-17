@@ -75,7 +75,7 @@ WHITESPACE_RE = re.compile(r'\s+')
 TALK_FILE_RE = re.compile(r'^talk([cm]\d{3})')
 CAST_CODE_RE = re.compile(r'^CAST_[A-Z](\d{3})$')
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
 
 
 # --- Scripts ----------------------------------------------------------------

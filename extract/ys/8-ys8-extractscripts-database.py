@@ -79,7 +79,7 @@ GAME_ROW = ('Ys VIII: Lacrimosa of Dana', 'Ys VIII -Lacrimosa of DANA-',
 
 SKIP_FILE_RE = re.compile(r'^(tes|test)')
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
 # A notebook title's age, "Laxia von Roswell (19)" / "（１９歳）".
 AGE_RE = re.compile(r'\s*[（(][^（()）]*[)）]\s*$')
 

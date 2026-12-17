@@ -39,6 +39,23 @@ size) and a FALCOM3 block of compressed data, which is a table of NUL-ended
 cells: flag, character, face, voice, message, two timings. It is one more
 file, `active_voice`.
 
+Portraits: a box with a face opens with `#<face>F` (Japanese text; the
+English has a few wrong), the image `visual/talkface/f_<face>.itp`. Most
+boxes have none, so a speaker who has a face in some boxes keeps it in the
+rest: the face most of their boxes with one use, by Japanese name. Everyone
+else takes their notebook picture: `text{,_en}/name.csv` gives each name
+(《白猫》, キリシャ) a label, and the picture is the character notebook's
+`visual/topic/person/ps_<label>.itp`, else the quest notebook's
+`visual/topic/quest/qs_<label>.itp`; a name with more than one is left out.
+The party's Monstrum and everyday names share a label whose drawing is the
+Monstrum, so it serves only the Monstrum name. A face of one form (the
+Monstrum's, or the person's) is never put on a line whose Japanese or English
+speaker is the other: the scripts pair such lines for both forms after the
+reveal, and the pair would give away who is who in search results. Aliases
+("赤の王", "白猫？", "???") get none. `ys-portraits.py ys9` converts the
+images to `itp/9/<file>.webp` (and leaves out some quest pictures); run it
+first, in the same directory, as pc_icon_html names only the images it wrote.
+
 A file is a script (`mp1000`), its scenes the script's functions, its place
 the map's minimap name in `text/mapname.csv` (`MN_T_MP1000` -> Balduq).
 Developers' test scripts (`tes*`) are left out.
@@ -78,6 +95,9 @@ SCRIPT_REF_RE = re.compile(r'(\w+):(\w+)')
 MAP_STEM_RE = re.compile(r'^(mp\d+)')
 
 VOICE_RE = re.compile(r'#(\d+)V')
+FACE_CODE_RE = re.compile(r'#(\d{5})F')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
 RUBY_RE = re.compile(r'#(\d+)R(.*?)#R')
 CODE_RE = re.compile(r'#-?\d+[A-QS-Za-z]|#-?\d+(?=#|$)|#%d[A-Za-z]|#[a-z](?![a-z])')
 BREAK_RE = re.compile(r'(\\p|\\n)')
@@ -303,6 +323,36 @@ def voice_of(lines):
     return int(m.group(1)) if m else None
 
 
+def load_notebook():
+    """({lang: {name: picture}}, {lang: Monstrum names}) from name.csv, for
+    pictures ys-portraits.py wrote: the character notebook's, else the
+    quest notebook's. The Japanese marks the Monstrum names: 《白猫》."""
+    tables = {lang: [r for r in csv.reader(io.StringIO(read_text(ROOT / f'text{DIRS[lang]}' / 'name.csv')))
+                     if len(r) > 2 and r[0].startswith('CHRNAME_') and r[1].strip() and r[2]]
+              for lang in LANGS}
+    mons_ids = {r[0] for r in tables['ja'] if r[1].strip().startswith('《')}
+    mons_labels = {r[2] for r in tables['ja'] if r[0] in mons_ids}
+    faces, monstrum = {}, {}
+    for lang in LANGS:
+        labels = collections.defaultdict(set)
+        mons_names = set()
+        for r in tables[lang]:
+            name = r[1].strip().strip('《》')
+            if r[0] in mons_ids:
+                mons_names.add(name)
+            labels[name].add(r[2])
+        faces[lang] = {}
+        for name, ls in labels.items():
+            if name not in mons_names:
+                ls = ls - mons_labels
+            pics = ({f'ps_{l}' for l in ls if (PORTRAIT_DIR / f'ps_{l}.webp').exists()}
+                    or {f'qs_{l}' for l in ls if (PORTRAIT_DIR / f'qs_{l}.webp').exists()})
+            if len(pics) == 1:
+                faces[lang][name] = pics.pop()
+        monstrum[lang] = mons_names
+    return faces, monstrum
+
+
 def sql(s):
     return "'" + str(s).replace("'", "''") + "'"
 
@@ -381,6 +431,7 @@ def main():
     stats = collections.Counter()
     unknown = collections.Counter()
     rows = []
+    faces = []      # per row: (face code or None, Japanese name, English name)
 
     def add(fname, scene, row, cid, je, en_lines, ja_lines):
         (jname, eng) = je
@@ -391,6 +442,8 @@ def main():
         if cid != NARRATION and not (jname and eng):
             unknown[cid] += 1
         row += 1
+        m = FACE_CODE_RE.search(' '.join(ja_lines))
+        faces.append((m.group(1) if m else None, jname or '', eng or ''))
         rows.append((GAME_ID, fname, scene, row, eng or '', en_search, en_html,
                      jname or '', ja_search, ja_html, '', ''))
         return row
@@ -435,6 +488,45 @@ def main():
     stats['files'] += bool(row)
     stats['active voice rows'] = row
 
+    # Portraits.
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys9 here first for portraits', file=err)
+    notebook, monstrum = load_notebook()
+    have = {p.stem for p in PORTRAIT_DIR.glob('*.webp')}
+
+    def is_monstrum(jname, eng):
+        return jname in monstrum['ja'] or eng in monstrum['en']
+
+    by_name = collections.defaultdict(collections.Counter)
+    face_names = collections.defaultdict(collections.Counter)
+    for code, jname, eng in faces:
+        if code and f'f_{code}' in have:
+            by_name[jname][code] += 1
+            face_names[code][is_monstrum(jname, eng)] += 1
+    default_face = {n: c.most_common(1)[0][0] for n, c in by_name.items() if n}
+    # A face is a Monstrum's if most of its lines are spoken under a Monstrum name.
+    monstrum_face = {code: c[True] > c[False] for code, c in face_names.items()}
+
+    def portrait(code, jname, eng):
+        if code and f'f_{code}' in have:
+            source = 'the box\'s face'
+        elif jname in default_face:
+            code, source = default_face[jname], 'the speaker\'s face'
+        else:
+            pic = notebook['ja'].get(jname) if jname else notebook['en'].get(eng)
+            return (pic, 'a notebook picture') if pic else (None, None)
+        if monstrum_face[code] != is_monstrum(jname, eng):
+            return None, 'none: the other form\'s face'
+        return f'f_{code}', source
+
+    icons = []
+    sources = collections.Counter()
+    for r, meta in zip(rows, faces):
+        pic, source = portrait(*meta)
+        sources[source] += 1
+        icons.append(PORTRAIT_HTML.format(game=GAME_ID, name=pic) if pic else '')
+    rows = [r[:-1] + (icon,) for r, icon in zip(rows, icons)]
+
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
             'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
     out = [f'delete from script where game_id = {GAME_ID};\n']
@@ -469,6 +561,8 @@ def main():
     print(f'rows with no English: {stats["no English"]}; with no Japanese: {stats["no Japanese"]}; '
           f'with no speaker: {stats["no speaker"]}; with leftover codes: {stats["leftover codes"]}',
           file=err)
+    print(f'rows with a portrait: {sum(bool(i) for i in icons)} '
+          f'({", ".join(f"{s} {n}" for s, n in sources.most_common() if s)})', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(20)}', file=err)
 
 

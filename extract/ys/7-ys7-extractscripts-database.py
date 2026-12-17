@@ -75,7 +75,7 @@ GENERIC_HANDLE_RE = re.compile(r'^(ev)?c\d+[a-z]?$')
 REF_RE = re.compile(r'^@(\d+)$')
 FACE_RE = re.compile(r'#(\d{3})\d{2}F')
 FACE_CODE_RE = re.compile(r'#(\d{5})F')
-PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp?v=2"/>'
 FUNC_MAP_RE = re.compile(r'^mp(\d{4})_')
 ARG_NPC_RE = re.compile(r'^\s*NPC\s+"([^"]+)"\s+"@(\d+)"')
 ARG_PLACE_RE = re.compile(r'\[MAP_SET\][^\[]*?^\s*"@(\d+)"', re.M | re.S)
