@@ -1,0 +1,306 @@
+"""Extract Ys I Chronicles (game 1) dialogue into ys1.sql.
+
+English is the Steam "Ys I & II Chronicles+" (2013), Japanese the Japanese
+Windows "Ys I&II Chronicles" (2009); the Steam release has no Japanese.
+`YS1_DATA` (default ~/Documents/programming/Falcom/data/ys1) holds:
+
+  en/scena.dat    etc/scena.dat from the Steam data_ys1 archive (unpacked
+                  with Kyuuhachi's nani.py, see README.md)
+  en/ys1plus.exe  the Steam game program
+  jp/ys1data.dat  the Japanese disc's YsC/ys1data.dat
+  jp/ys1c.exe     the Japanese disc's YsC/ys1c.exe
+
+ys1data.dat is a u32 count, that many u32 sizes and the files back to back,
+with no names; one of them is the Japanese scena.dat.
+
+scena.dat holds every string of the game: a u32 count, the u32 size of the
+text, a u32 length per string id (0xFFFFFFFF for an unused id) and the
+strings (cp932, NUL-terminated, each byte XORed with 0xA5) one after
+another.
+Ids 0-210 are items, their descriptions and the name list; the rest is
+dialogue, in conversations (runs of ids between unused or empty ones) ordered
+by area and character. The Japanese has the same conversations in the same
+order and, but for one list of item-use reactions with two more lines, the
+same number of lines in each, so the two are paired conversation by
+conversation.
+
+Events are compiled into the game program. It has a table of 40-byte records
+indexed by string id: a type, the speaker (a string id from the name list, 0
+for narration and menus), the next string id and the record's own id. The
+table is found by looking for records whose own id follows the previous
+one's. Both programs give the same speaker for every paired line.
+
+Ids 212-322 are characters' reactions to an item being used near them; they
+make one file, 0212_reactions. Ids 323-411 are system text (area and chapter
+names, menu words, error messages; speaker 0) and are left out. From 2783
+on, straight after the last conversation, is field text (signposts, locked
+doors, using items), the file 2783_field_text.
+
+Ys I has no script files. Here a "file" is a run of conversations led by the
+same character (the one speaking most), named after the first string id and
+the character ("0412_doctor_bludo"); narration-only conversations join the
+file before them. Each file's place name is its character's name.
+
+Text: `\\n` breaks lines; `#0N` (colors) and, in Japanese, `>N` and `<N`
+(spacing) are dropped.
+
+Writes ys1.sql, ys1-places.sql and ys1-game.sql to the current directory.
+"""
+
+import collections
+import difflib
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+
+GAME_ID = 1
+GAME_ROW = ('Ys I Chronicles', 'Ys I Chronicles', 'イースI クロニクルズ')
+
+ROOT = Path(os.environ.get('YS1_DATA', Path.home() / 'Documents' / 'programming' / 'Falcom' / 'data' / 'ys1'))
+EN_SCENA, EN_EXE = ROOT / 'en' / 'scena.dat', ROOT / 'en' / 'ys1plus.exe'
+JP_ARCHIVE, JP_EXE = ROOT / 'jp' / 'ys1data.dat', ROOT / 'jp' / 'ys1c.exe'
+ENC = 'cp932'
+KEY = 0xA5
+UNUSED = 0xFFFFFFFF
+
+FIRST_DIALOGUE_ID = 212          # after the name list and its '****' end marker
+STORY_START = 412                # English id of the first conversation ("Ah, good. You're awake.")
+REACTIONS = ('0212_reactions', 'Reactions', '反応')
+FIELD_START = 2783               # English id where the field text starts, inside Dark Fact's run
+FIELD = ('2783_field_text', 'Signs, doors and items', '看板・扉・アイテム')
+RECORD = 0x28                    # event record size
+REC_SPEAKER, REC_NEXT, REC_ID = 1, 2, 3
+NARRATION = 0
+
+CODE_RE = re.compile(r'#0\d|[<>]\d')
+WHITESPACE_RE = re.compile(r'\s+')
+DROP_RE = re.compile(r'^Line cut from PC88 version$')
+# The Japanese name list has Adol as アドルさん (how others address him).
+JP_NAME_FIXES = {'アドルさん': 'アドル'}
+
+
+# --- Strings ----------------------------------------------------------------
+
+def parse_scena(data):
+    """scena.dat (still XORed) -> {string id: text}, or None if it isn't one."""
+    if len(data) < 8:
+        return None
+    n, total = struct.unpack_from('<II', data, 0)
+    if not 0 < n < 0x10000 or 8 + 4 * n + total != len(data):
+        return None
+    lengths = struct.unpack_from(f'<{n}I', data, 8)
+    pos, out = 8 + 4 * n, {}
+    for i, length in enumerate(lengths):
+        if length == UNUSED:
+            continue
+        text = bytes(b ^ KEY for b in data[pos:pos + length])
+        out[i] = text.split(b'\0')[0].decode(ENC, 'replace')
+        pos += length
+    return out if pos == len(data) else None
+
+
+def jp_scena():
+    """The Japanese scena.dat: the entry of ys1data.dat that parses as one."""
+    data = JP_ARCHIVE.read_bytes()
+    n, = struct.unpack_from('<I', data, 0)
+    sizes = struct.unpack_from(f'<{n}I', data, 4)
+    pos = 4 + 4 * n
+    for size in sizes:
+        strings = parse_scena(data[pos:pos + size])
+        if strings:
+            return strings
+        pos += size
+    raise SystemExit(f'{JP_ARCHIVE}: no scena.dat entry')
+
+
+# --- Event table ------------------------------------------------------------
+
+def speakers(exe, ids):
+    """{string id: speaker string id} from the program's event table."""
+    data = exe.read_bytes()
+    bases = collections.Counter()
+    for pos in range(0, len(data) - 2 * RECORD, 4):
+        a = struct.unpack_from('<I', data, pos + 4 * REC_ID)[0]
+        if 200 < a < 0x10000 and struct.unpack_from('<I', data, pos + RECORD + 4 * REC_ID)[0] == a + 1:
+            bases[pos - a * RECORD] += 1
+    base = bases.most_common(1)[0][0]
+    out = {}
+    for i in ids:
+        rec = struct.unpack_from('<10I', data, base + i * RECORD)
+        if rec[REC_ID] != i:
+            raise SystemExit(f'{exe}: no event record for string {i}')
+        out[i] = rec[REC_SPEAKER]
+    return out
+
+
+# --- Pairing ----------------------------------------------------------------
+
+def conversations(strings):
+    """Runs of consecutive dialogue ids with text."""
+    out, cur = [], []
+    for i in range(FIRST_DIALOGUE_ID, max(strings) + 2):
+        if strings.get(i):
+            cur.append(i)
+        elif cur:
+            out.append(cur)
+            cur = []
+    return out
+
+
+def pair(en_runs, jp_runs, en_spk, jp_spk):
+    """[(en run, jp run, [(en id|None, jp id|None)])], aligned by run length
+    and, inside runs of different lengths, by speaker."""
+    out = []
+    sm = difflib.SequenceMatcher(None, [len(r) for r in en_runs], [len(r) for r in jp_runs],
+                                 autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal' or (tag == 'replace' and i2 - i1 == j2 - j1):
+            for e, j in zip(en_runs[i1:i2], jp_runs[j1:j2]):
+                if len(e) == len(j):
+                    out.append((e, j, list(zip(e, j))))
+                    continue
+                lines = []
+                inner = difflib.SequenceMatcher(None, [en_spk[x] for x in e], [jp_spk[x] for x in j],
+                                                autojunk=False)
+                for t, a1, a2, b1, b2 in inner.get_opcodes():
+                    if t == 'equal' or (t == 'replace' and a2 - a1 == b2 - b1):
+                        lines += list(zip(e[a1:a2], j[b1:b2]))
+                    else:
+                        lines += [(x, None) for x in e[a1:a2]] + [(None, x) for x in j[b1:b2]]
+                out.append((e, j, lines))
+        else:
+            out += [(e, [], [(x, None) for x in e]) for e in en_runs[i1:i2]]
+            out += [([], j, [(None, x) for x in j]) for j in jp_runs[j1:j2]]
+    return out
+
+
+# --- Output -----------------------------------------------------------------
+
+def clean_lines(text):
+    lines = [line.strip(' 　') for line in CODE_RE.sub('', text).split('\n')]
+    return [line for line in lines if line]
+
+
+def render(lines, html):
+    return '<br/>'.join(lines) if html else WHITESPACE_RE.sub(' ', ' '.join(lines)).strip()
+
+
+def slug(name):
+    return re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
+
+
+def sql(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def main():
+    err = sys.stderr
+    en = parse_scena(EN_SCENA.read_bytes())
+    if not en:
+        raise SystemExit(f'{EN_SCENA}: not a scena.dat')
+    jp = jp_scena()
+    en_runs, jp_runs = conversations(en), conversations(jp)
+    en_spk = speakers(EN_EXE, [i for r in en_runs for i in r])
+    jp_spk = speakers(JP_EXE, [i for r in jp_runs for i in r])
+
+    def name(spk, lang):
+        if spk == NARRATION:
+            return ''
+        return en.get(spk, '') if lang == 'en' else JP_NAME_FIXES.get(jp.get(spk, ''), jp.get(spk, ''))
+
+    stats = collections.Counter()
+    files = []   # [fname, lead speaker, [(e, j)]]
+    segments = []
+    for e_run, j_run, lines in pair(en_runs, jp_runs, en_spk, jp_spk):
+        cut = next((k for k, (e, _) in enumerate(lines) if e is not None and e >= FIELD_START), None)
+        if cut:
+            segments += [(e_run, j_run, lines[:cut]), (None, None, lines[cut:])]
+        else:
+            segments.append((e_run, j_run, lines))
+    for e_run, j_run, lines in segments:
+        if e_run is None and j_run is None:
+            files.append([FIELD[0], FIELD, lines])
+            continue
+        if e_run and e_run[0] < STORY_START:
+            # Reactions to an item, one character each, then system text.
+            kept = [(e, j) for e, j in lines
+                    if (en_spk[e] if e is not None else jp_spk[j]) != NARRATION]
+            stats['system strings'] += len(lines) - len(kept)
+            if files and files[-1][0] == REACTIONS[0]:
+                files[-1][2] += kept
+            else:
+                files.append([REACTIONS[0], REACTIONS, kept])
+            continue
+        spk = en_spk if e_run else jp_spk
+        talkers = collections.Counter(spk[x] for x in (e_run or j_run) if spk[x] != NARRATION)
+        lead = talkers.most_common(1)[0][0] if talkers else None
+        if files and (lead is None or lead == files[-1][1]):
+            files[-1][2] += lines
+            continue
+        first = (e_run or j_run)[0]
+        files.append([f'{first:04d}_{slug(name(lead, "en") or "narration")}', lead, list(lines)])
+
+    rows, places = [], {}
+    for fname, lead, lines in files:
+        row = 0
+        for e, j in lines:
+            en_lines = clean_lines(en[e]) if e is not None else []
+            jp_lines = clean_lines(jp[j]) if j is not None else []
+            if en_lines and DROP_RE.match(' '.join(en_lines)):
+                stats['dropped'] += 1
+                continue
+            if not en_lines and not jp_lines:
+                continue
+            if e is not None and j is not None and en_spk[e] != jp_spk[j]:
+                stats['speaker mismatch'] += 1
+            if e is None or j is None:
+                stats['one-language rows'] += 1
+            spk = en_spk[e] if e is not None else jp_spk[j]
+            row += 1
+            rows.append((GAME_ID, fname, 1, row, name(spk, 'en'), render(en_lines, False),
+                         render(en_lines, True), name(spk, 'ja'), render(jp_lines, False),
+                         render(jp_lines, True), '', ''))
+        if row:
+            stats['files'] += 1
+            if lead in (REACTIONS, FIELD):
+                places[fname] = lead[1:]
+            elif lead is not None:
+                places[fname] = (name(lead, 'en'), name(lead, 'ja'))
+
+    cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+    out = [f'delete from script where game_id = {GAME_ID};\n']
+    for r in rows:
+        stats['no English'] += not r[5]
+        stats['no Japanese'] += not r[8]
+        stats['no speaker'] += not r[4]
+        stats['leftover markup'] += bool(re.search(r'#\d|[<>]\d|\\n', r[5] + r[8]))
+        out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
+    Path('ys1.sql').write_text(''.join(out), encoding='utf-8')
+    place_sql = [f'delete from file where game_id = {GAME_ID};\n']
+    for fname, (eng, jpn) in sorted(places.items()):
+        place_sql.append('insert into file (game_id, fname, place_name_eng, place_name_jpn) values\n'
+                         f'({sql(GAME_ID)},{sql(fname)},{sql(eng)},{sql(jpn)});\n')
+    Path('ys1-places.sql').write_text(''.join(place_sql), encoding='utf-8')
+    Path('ys1-game.sql').write_text(
+        'insert into game (id, title_eng, title_jpn_roman, title_jpn) values\n'
+        f'({sql(GAME_ID)},{",".join(sql(v) for v in GAME_ROW)})\n'
+        'on conflict (id) do update set\n'
+        '  title_eng = excluded.title_eng,\n'
+        '  title_jpn_roman = excluded.title_jpn_roman,\n'
+        '  title_jpn = excluded.title_jpn;\n', encoding='utf-8')
+
+    print(f'{len(en_runs)} English and {len(jp_runs)} Japanese conversations; '
+          f'{len(rows)} rows in {stats["files"]} files; {len(places)} place rows', file=err)
+    print(f'rows with no English: {stats["no English"]}; with no Japanese: {stats["no Japanese"]} '
+          f'(one-language rows: {stats["one-language rows"]}); with no speaker: {stats["no speaker"]}; '
+          f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}; '
+          f'dropped: {stats["dropped"]}; system strings left out: {stats["system strings"]}', file=err)
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+    main()

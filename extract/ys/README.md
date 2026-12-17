@@ -31,6 +31,26 @@ the compiled script format, which Felghana and Ys VI share. About 1% of rows
 have no speaker: the protagonist's lines in a branch for "anyone but
 Yunica". There are no place names (they exist only in the English program).
 
+## Ys I Chronicles (game 1)
+
+The Steam "Ys I & II Chronicles+" has no Japanese, so the Japanese comes from
+the Japanese Windows "Ys I&II Chronicles" (2009) disc. Put four files in
+`~/Documents/programming/Falcom/data/ys1` (or `YS1_DATA`):
+
+```
+en/scena.dat    # etc/scena.dat from the Steam release/data_ys1.ni (nani.py, as for Origin)
+en/ys1plus.exe  # the Steam program
+jp/ys1data.dat  # the disc's YsC/ys1data.dat
+jp/ys1c.exe     # the disc's YsC/ys1c.exe
+python 1-ys1-extractscripts-database.py   # -> ys1.sql, ys1-places.sql, ys1-game.sql
+```
+
+The strings are in `scena.dat` (lightly scrambled); speakers come from an
+event table compiled into each program. The docstring describes both. Ys I
+has no script files, so a "file" here is a run of conversations led by one
+character, named after them ("0412_doctor_bludo"), and that name is its
+place name. Rows without a speaker are narration and menu choices.
+
 ## Ys: The Oath in Felghana (game 3)
 
 Felghana's archives unpack the same way, into
@@ -117,7 +137,8 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 ```
 
 Then load each game (game row first: `script` and `file` reference it; the
-other games are the same with `ysx*.sql`, `celceta*.sql` and `origin*.sql`)
+other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
+`felghana*.sql` and `ys1*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
