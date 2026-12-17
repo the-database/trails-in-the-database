@@ -2,6 +2,7 @@
 column (`script.pc_icon_html`).
 
     python ys-portraits.py ys1        # -> itp/1/{cp,ch}_{ev_<n>,shop_<n>}.webp
+    python ys-portraits.py ys2        # -> itp/2/{cp,ch}_shop_<n>.webp
     python ys-portraits.py celceta    # -> itp/4/f_<face>.webp
     python ys-portraits.py ys7        # -> itp/7/f_<face>.webp
     python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
@@ -101,6 +102,21 @@ bottom row first, each padded to 4 bytes. YS1_COMPLETE and YS1_CHRONICLES
 pick, for each set, the pictures of the people who speak and the square of
 each face; the extractor names who is who.
 
+Ys II Chronicles (`YS2_DIR`, the Steam "Ys II" folder) likewise: the faces
+are cropped from the shop scenes in `release/data_ys2.ni`, Complete (2001)
+`sf_<n>.256` and Chronicles (2009) `sf_<n>n.256` (344x320; the same pictures
+as `s_<n>`, larger). A .256 file is a u32 width, a u32 height and 8-bit
+pixels, top row first, with no palette of its own. The palettes are in
+`init/colorf.pal` (`init/color.pal` for the smaller set): "PAL ", u32 1, u32
+block count, u32 colour count, then blocks, each a u32 count and that many
+RGBx colours. Block 0 is the 50 colours every picture shares (indexes 0-49);
+the shop scenes' own 206 colours (50-255) are blocks 132-139 for Complete and
+163-170 for Chronicles, one per scene in file order (YS2_SHOPS). The event
+pictures (`i_<n>.ski`, run-length frames) are not used: which palette block
+goes with each is not in the data files, and the blocks tried give
+washed-out, single-hue pictures, so their colours cannot be checked.
+YS2_COMPLETE and YS2_CHRONICLES give each face's square.
+
 Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
 `avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
 p3a-extract.py into `asset/dx11/image/` (see README.md); they are BC7 DDS,
@@ -136,6 +152,10 @@ GAMES = {
     'ys1': {
         'id': 1,
         'dir': Path(os.environ.get('YS1_DIR', STEAM / 'Ys I')),
+    },
+    'ys2': {
+        'id': 2,
+        'dir': Path(os.environ.get('YS2_DIR', STEAM / 'Ys II')),
     },
     'celceta': {
         'id': 4,
@@ -213,6 +233,33 @@ YS1_CHRONICLES = {
     'shop_130b': ('shopf_13n', (174, 35, 170)),
 }
 YS1_SETS = {'cp': ((0, 0, 255), YS1_COMPLETE), 'ch': ((0, 255, 0), YS1_CHRONICLES)}
+
+# Ys II: the shop scenes in the order of their palette blocks; set -> (suffix
+# of its pictures, its first block, face -> square: left, top, edge). Each
+# face is one person: shop_000 is Lilia (with her mother), shop_001 her mother
+# alone, shop_035 the doctor (with the nurse).
+YS2_SHOPS = ('000', '001', '010', '020', '030', '035', '040', '050')
+YS2_COMPLETE = {
+    'shop_000': (5, 0, 165),
+    'shop_001': (140, 20, 170),
+    'shop_010': (80, 0, 170),
+    'shop_020': (65, 0, 175),
+    'shop_030': (130, 0, 170),
+    'shop_035': (10, 10, 150),
+    'shop_040': (85, 0, 175),
+    'shop_050': (105, 0, 170),
+}
+YS2_CHRONICLES = {
+    'shop_000': (15, 0, 165),
+    'shop_001': (160, 5, 170),
+    'shop_010': (95, 0, 170),
+    'shop_020': (95, 0, 175),
+    'shop_030': (70, 0, 170),
+    'shop_035': (200, 25, 144),
+    'shop_040': (60, 0, 175),
+    'shop_050': (105, 0, 170),
+}
+YS2_SETS = {'cp': ('', 132, YS2_COMPLETE), 'ch': ('n', 163, YS2_CHRONICLES)}
 
 ITP_RAW_MAGIC = 0x40108810
 ITP_1004 = 1004
@@ -525,6 +572,34 @@ def ys1_faces(game, _key):
             yield f'{prefix}_{name}', crop(w, rgba, *square)
 
 
+def pal_blocks(data):
+    """The colour blocks of a Ys II .pal file, each a list of RGBA bytes."""
+    magic, _version, n, _colours = struct.unpack_from('<4sIII', data, 0)
+    if magic != b'PAL ':
+        raise ValueError('not a PAL file')
+    blocks, p = [], 16
+    for _ in range(n):
+        count, = struct.unpack_from('<I', data, p)
+        blocks.append([data[p + 4 + 4 * i:p + 7 + 4 * i] + b'\xff' for i in range(count)])
+        p += 4 + 4 * count
+    return blocks
+
+
+def ys2_faces(game, _key):
+    """(cp_<face> | ch_<face>, (w, h, rgba)) of each face of both sets."""
+    ni = game['dir'] / 'release' / 'data_ys2.ni'
+    files = nni_files(ni, 'sf_')
+    blocks = pal_blocks(nni_files(ni, 'init/colorf.pal')['init/colorf.pal'])
+    for prefix, (suffix, first, faces) in YS2_SETS.items():
+        for name, square in faces.items():
+            shop = name.split('_')[1]
+            palette = blocks[0] + blocks[first + YS2_SHOPS.index(shop)]
+            data = files[f'sf_{shop}{suffix}.256']
+            w, h = struct.unpack_from('<II', data, 0)
+            rgba = b''.join(palette[i] for i in data[8:8 + w * h])
+            yield f'{prefix}_{name}', crop(w, rgba, *square)
+
+
 def falcom3(data, p):
     """Decompress a FALCOM3 stream at p: u32 flags, block count, compressed
     size, segment size, output size; then blocks of u32 size (counting the
@@ -624,7 +699,7 @@ def ysx_faces(game, _key):
 
 
 DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
-SOURCES = {'ys1': ys1_faces, 'celceta': itp_faces, 'ys7': itp_faces,
+SOURCES = {'ys1': ys1_faces, 'ys2': ys2_faces, 'celceta': itp_faces, 'ys7': itp_faces,
            'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ys8': ys8_faces,
            'ys9': ys9_faces, 'ysx': ysx_faces}
 

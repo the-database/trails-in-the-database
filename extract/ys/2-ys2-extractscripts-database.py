@@ -49,6 +49,15 @@ Ys II has no script files. As for Ys I, a "file" is a run of conversations
 after its first record and that character ("0874_banoa"); its place name is
 the character's name.
 
+Portraits: as in Ys I, the game shows no faces in dialogue; the shop scenes
+draw the shopkeepers (and Lilia at home), in the two sets of art the player
+picks from: Complete (2001), in pc_icon_html, and Chronicles (2009), in
+evo_icon_html (the site's switch). FACES names who is who, by the speaker's
+English name (checked against the art, the notebook's sprites and what each
+sells); `ys-portraits.py ys2` crops the faces to `itp/2/cp_<face>.webp` and
+`itp/2/ch_<face>.webp`. Run it first, in the same directory: the columns
+name only the images it wrote. Everyone else has no picture.
+
 Writes ys2.sql, ys2-places.sql and ys2-game.sql to the current directory.
 """
 
@@ -87,6 +96,21 @@ ROO_RE = re.compile(r'#R#(.*?)(?:#R#|$)', re.S)
 REACTIONS = ('reactions', 'Reactions', '反応')
 REACTION_MIN = 10
 CODE_RE = re.compile(r'#[A-Za-z]\d*#')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
+# Speaker (English name) -> face, in both sets: Lilia's home (Lilia, and her
+# mother Banoa alone), Guido's arms, Jade's items, Dr. Flair's clinic (Nurse
+# Sarina alone, then the doctor with her), Regg's well and Zalem's weapons.
+FACES = {
+    'Lilia': 'shop_000',
+    'Banoa': 'shop_001',
+    'Guido': 'shop_010',
+    'Jade': 'shop_020',
+    'Nurse Sarina': 'shop_030',
+    'Flair Rall': 'shop_035',
+    'Regg': 'shop_040',
+    'Zalem': 'shop_050',
+}
 WHITESPACE_RE = re.compile(r'\s+')
 
 
@@ -299,6 +323,17 @@ def main():
             return ''
         return clean_lines(en_text(rec) if lang == 'en' else jp_text(rec))[0]
 
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys2 here first for portraits', file=err)
+
+    def portrait(actor, art):
+        """The <img> of the speaker's face in one set ('cp' Complete, 'ch'
+        Chronicles), or ''."""
+        face = FACES.get(name(actor, 'en'))
+        if face and (PORTRAIT_DIR / f'{art}_{face}.webp').exists():
+            return PORTRAIT_HTML.format(game=GAME_ID, name=f'{art}_{face}')
+        return ''
+
     stats = collections.Counter()
     pairs = pair(en_recs, jp_recs, en_calls, jp_calls)
     en_chain, jp_chain = chains(en_recs), chains(jp_recs)
@@ -393,7 +428,9 @@ def main():
             row += 1
             rows.append((GAME_ID, fname, 1, row, name(actor, 'en'), render(en_lines, False),
                          render(en_lines, True), name(actor, 'ja'), render(jp_lines, False),
-                         render(jp_lines, True), '', ''))
+                         render(jp_lines, True), '', portrait(actor, 'cp'), portrait(actor, 'ch')))
+            stats['Complete portraits'] += bool(rows[-1][-2])
+            stats['Chronicles portraits'] += bool(rows[-1][-1])
         if row:
             stats['files'] += 1
             if lead is REACTIONS:
@@ -402,7 +439,7 @@ def main():
                 places[fname] = (name(lead, 'en'), name(lead, 'ja'))
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
-            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html')
     out = [f'delete from script where game_id = {GAME_ID};\n']
     for r in rows:
         stats['no English'] += not r[5]
@@ -432,6 +469,8 @@ def main():
           f'({stats["not shown by a message call"]} not shown by a message call); '
           f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}',
           file=err)
+    print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
+          f'{stats["Chronicles portraits"]} Chronicles', file=err)
 
 
 if __name__ == '__main__':
