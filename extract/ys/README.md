@@ -254,6 +254,7 @@ are compiled `.dat` files inside `.p3a` archives. Stage them first
 python p3a-extract.py "$G/script.p3a" ~/Documents/programming/Ingert/data/ysx script/ script_eng/
 python p3a-extract.py "$G/script.p3a" ~/Documents/programming/KuroTools/ysx_extract table/ table_eng/
 python p3a-extract.py "$G/misc.p3a" ~/Documents/programming/KuroTools/ysx_extract maya_scene/ maya_scene_eng/
+python p3a-extract.py "$G/asset_image.p3a" ~/Documents/programming/KuroTools/ysx_extract asset/dx11/image/avfc asset/dx11/image/tkfc
 cd ~/Documents/programming/Ingert && ./target/release/ingert.exe data/ysx   # -> data/ysx.ing
 ```
 
@@ -270,6 +271,23 @@ of the pre-built cutscenes (`maya_scene`), which go in where the script plays
 them. About 1% of rows have no speaker name: the NPC you are talking to
 (`268435454` in `TK_*` functions, `1048577` for shopkeepers) is named by the
 map's scene data, which isn't read yet.
+
+Portraits: the game shows faces only by its field banter, but `t_name`
+gives every main and named character one (an `avfc`/`tkfc` image, staged
+above). `ys-portraits.py ysx` converts them (`YSX_TBL`, as for the
+extractor); run it before the extractor, in the same folder, and copy
+`itp/10/` to the site root:
+
+```
+python ys-portraits.py ysx   # -> itp/10/f_<face>.webp (45 files)
+python 10-ysx-extractscripts-database.py
+```
+
+A line takes its speaker's face; renamed lines take the face of the name
+they show (a character's own voice, "カージャの声", keeps it), so aliases
+("Lighthouse Keeper"), "???" and unnamed voices ("Man's Voice") get none.
+About three rows in four have one; the old man, most townsfolk and
+islanders have no portrait.
 
 ## Creating the database
 

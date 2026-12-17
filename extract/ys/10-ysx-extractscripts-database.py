@@ -32,6 +32,19 @@ copy of field banter (`system[5,22]`); the active voice table has all of it
 and goes in as one more file, `active_voice`.
 
 Places come from t_map_info: its area and sea sections name each map script.
+
+Portraits: t_name gives a character's face (`avfc1200`, Grenn), which the
+game shows by its field banter; t_dialogue, the banter's voiced lines, gives
+the face of a few ids t_name has none for (Yule's); else a character whose 3D
+face is a named character's (`c2200_face`, Canute) has that face, if there
+is an image for it. `ys-portraits.py ysx` converts the images to
+`itp/10/f_<face>.webp`; run it first, in the same directory, and
+pc_icon_html names the ones it wrote. A line takes its speaker id's face,
+but chr_set_display_name also lends ids to other speakers (Karja's id
+speaks as Rosalind, or as "Shrieking Woman"), so a renamed line takes the
+face of the character with that name, or its id's face if the name is that
+character's voice (カージャの声); other names (aliases, "???", "All",
+"Man's Voice") get none. Field banter takes its speaker id's face.
 Writes ysx.sql, ysx-places.sql and ysx-game.sql to the current directory.
 """
 
@@ -70,6 +83,18 @@ MAYA_SPEAKERS = {
     'RILA_2': 151, 'ELDER': 150, 'GRENN': 201, 'ROSALIND': 202, 'CRUZ': 203,
     'MIRABEL': 205, 'GRIMSON': 250, 'PHYLLEIA': 251, 'GUNNAR': 252,
 }
+
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/f_{face}.webp"/>'
+FACE_MODEL_RE = re.compile(r'^c(\d{4})_face$')
+# The Raid Captainess is Karja under a helmet: the game's helmeted face.
+FACE_OVERRIDES = {62010: '0011', 62011: '0011'}
+# Names not to match: ロロ is the young Rollo of t_name, but the old man and
+# Karja's id also speak under it.
+NO_FACE_NAMES = {'ロロ', 'Rollo'}
+# Characters left without a face: Yule's banter face is the Snowfrost Witch,
+# which would give away who she is in scenes before the reveal.
+NO_FACE_CHARACTERS = {'ユール'}
 
 ANGLE_TAG_RE = re.compile(r'<[^>]*>')
 WHITESPACE_RE = re.compile(r'[ \t]+')
@@ -124,6 +149,44 @@ def load_names(tbl_dir):
         cid, = struct.unpack_from('<I', r)
         out.setdefault(cid, tbl_str(data, r, 8))
     return out
+
+
+def load_faces(jp_tbl, en_tbl, have):
+    """(chrId -> face, name -> face): a face is the number of an avfc/tkfc
+    image (`1200`, `0000_1`); `have(face)` says if there is an image. The
+    names are the characters' own, in either language, where they name one
+    face."""
+    data, rows = tbl_rows(jp_tbl / 't_name.tbl', 'SNameTable')
+    first = {}
+    for r in rows:
+        cid, = struct.unpack_from('<I', r)
+        first.setdefault(cid, (tbl_str(data, r, 48), tbl_str(data, r, 56)))
+    ddata, drows = tbl_rows(jp_tbl / 't_dialogue.tbl', 'DialogueTable')
+    voiced = collections.defaultdict(set)
+    for r in drows:
+        o, = struct.unpack_from('<Q', r, 96)
+        if ddata[o:o + 4] == b'avfc':
+            voiced[struct.unpack_from('<I', r, 40)[0]].add(tbl_str(ddata, r, 96)[4:])
+    faces = {}
+    for cid, (model, banter) in first.items():
+        m = FACE_MODEL_RE.match(model)
+        if cid in FACE_OVERRIDES:
+            faces[cid] = FACE_OVERRIDES[cid]
+        elif banter:
+            faces[cid] = banter[4:]
+        elif len(voiced.get(cid, ())) == 1:
+            faces[cid] = next(iter(voiced[cid]))
+        elif m and have(m.group(1)):
+            faces[cid] = m.group(1)
+    jp_names = load_names(jp_tbl)
+    for cid in [c for c in faces if jp_names.get(c, '').strip() in NO_FACE_CHARACTERS]:
+        del faces[cid]
+    by_name = collections.defaultdict(set)
+    for names in (jp_names, load_names(en_tbl)):
+        for cid, face in faces.items():
+            if names.get(cid, '').strip() and names[cid].strip() not in NO_FACE_NAMES:
+                by_name[names[cid].strip()].add(face)
+    return faces, {n: f.pop() for n, f in by_name.items() if len(f) == 1}
 
 
 def load_map_names(tbl_dir):
@@ -397,6 +460,25 @@ def main():
     stats = collections.Counter()
     unknown = collections.Counter()
     unknown_maya = collections.Counter()
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ysx here first for portraits', file=sys.stderr)
+    faces, name_faces = load_faces(JP_TBL, EN_TBL, lambda f: (PORTRAIT_DIR / f'f_{f}.webp').exists())
+    no_image = collections.Counter()
+
+    def portrait(cid, en_override, jp_override):
+        """pc_icon_html of a line by cid, shown under these names ('' for
+        its own)."""
+        face = faces.get(cid)
+        if en_override or jp_override:
+            own = jp_names.get(cid, '').strip()
+            if not (own and jp_override in (f'{own}の声', f'{own}の声？')):
+                face = name_faces.get(jp_override.strip()) or name_faces.get(en_override.strip())
+        if not face:
+            return ''
+        if not (PORTRAIT_DIR / f'f_{face}.webp').exists():
+            no_image[face] += 1
+            return ''
+        return PORTRAIT_HTML.format(game=GAME_ID, face=face)
 
     def speaker(cid, override, names):
         if override:
@@ -427,10 +509,11 @@ def main():
                 unknown[cid] += 1
             # Cutscene lines carry a voice name (VO_..) instead of a number.
             stats['maya'] += isinstance((j or e)[3], str)
+            icon = portrait(cid, e[4] if e else '', j[4] if j else '')
             row += 1
             rows.append((GAME_ID, stem, scene, row, eng, render(en_lines, False),
                          render(en_lines, True), jpn, render(jp_lines, False),
-                         render(jp_lines, True), '', ''))
+                         render(jp_lines, True), '', icon))
         stats['files'] += bool(row)
 
     # Field banter. Exchanges repeat lines for different triggers; each line
@@ -457,7 +540,7 @@ def main():
             row += 1
             rows.append((GAME_ID, ACTIVE_VOICE_FNAME, scene, row, eng,
                          render(en_lines, False), render(en_lines, True), jpn,
-                         render(jp_lines, False), render(jp_lines, True), '', ''))
+                         render(jp_lines, False), render(jp_lines, True), '', portrait(cid, '', '')))
     stats['active voice rows'] = row
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
@@ -466,6 +549,7 @@ def main():
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
+        stats['portraits'] += bool(r[11])
         out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
     Path('ysx.sql').write_text(''.join(out), encoding='utf-8')
 
@@ -493,6 +577,8 @@ def main():
           f'{stats["no Japanese"]}; unpaired: {stats["unpaired"]}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
+    print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
+          f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'cutscene lines: {stats["maya"]}; unmapped cutscene speakers: {dict(unknown_maya)}',
           file=err)
 

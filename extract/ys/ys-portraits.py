@@ -6,6 +6,7 @@ column (`script.pc_icon_html`).
     python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
     python ys-portraits.py felghana   # -> itp/3/f_<cast>_<face>.webp
     python ys-portraits.py ys6        # -> itp/6/f_<cast>_<face>.webp
+    python ys-portraits.py ysx        # -> itp/10/f_<face>.webp
 
 In Celceta and Ys SEVEN a dialogue box with a portrait opens with a face code,
 `#<face>F`: three digits for the character, two for the expression
@@ -60,6 +61,16 @@ animation is one frame (k), with no empty ones. Felghana's faces are
 each at (56,0)-(200,128); the crop is the 128x128 square centred across.
 Both are kept at that size, which frames the faces as Origin's are.
 
+Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
+`avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
+p3a-extract.py into `asset/dx11/image/` (see README.md); they are BC7 DDS,
+which ImageMagick reads. `<face>` is a character's model number, with a
+suffix for outfits (0000_1). The tkfc image is a square 256x256 face, the
+avfc one the same art closer up, in a band (8,40)-(256,212). Each face is
+the tkfc image, whole, or where a character has none, the 172x172 square of
+the avfc band centred across. avfc1200_1 is two faces side by side (Grenn
+and Cruz) and is left out.
+
 `freadp`: u32 compressed size (counted after this field), u32 output size,
 u32 chunk count, then chunks, each a u16 length (counting itself), Falcom's
 BZip mode 2 data (see `bzip_chunk`) and a byte, nonzero if more chunks
@@ -107,6 +118,12 @@ GAMES = {
         'dir': Path(os.environ.get('YS6_DIR', STEAM / 'Ys VI')),
         'resize': False,
     },
+    'ysx': {
+        'id': 10,
+        'dir': Path(os.environ.get('YSX_TBL', Path.home() / 'Documents' / 'programming' / 'KuroTools'
+                                   / 'ysx_extract')) / 'asset' / 'dx11' / 'image',
+        'resize': False,
+    },
 }
 
 ITP_RAW_MAGIC = 0x40108810
@@ -122,6 +139,10 @@ AIA_GAMES = {
     'felghana': ('data_us.ni', re.compile(r'^ani/f_(\d+)\.aia$'), (56, 56, 144), None),
     'ys6': ('data.ni', re.compile(r'^ani/f(\d+)\.aia$'), (64, 0, 128), None),
 }
+# Ys X: the square taken from an avfc band (left, top, edge), and the faces
+# left out.
+YSX_AVFC_CROP = (42, 40, 172)
+YSX_SKIP = {'1200_1'}
 QUALITY = 85
 MAGICK = os.environ.get('MAGICK', 'magick')
 
@@ -364,9 +385,20 @@ def aia_faces(game, key):
             yield f'f_{m.group(1)}_{face:02d}', crop(cw, canvas, *crop_box)
 
 
+def ysx_faces(game, _key):
+    """(f_<face>, (image path, crop or None)) of each Ys X face: its tkfc
+    image, else a square of its avfc one."""
+    for src in sorted(game['dir'].glob('avfc*.dds')):
+        face = src.stem[len('avfc'):]
+        if face in YSX_SKIP:
+            continue
+        tk = src.with_name(f'tkfc{face}.dds')
+        yield f'f_{face}', (tk, None) if tk.exists() else (src, YSX_AVFC_CROP)
+
+
 DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
 SOURCES = {'celceta': itp_faces, 'ys7': itp_faces,
-           'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces}
+           'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ysx': ysx_faces}
 
 
 def png(w, h, rgba):
@@ -379,8 +411,11 @@ def png(w, h, rgba):
             + chunk(b'IEND', b''))
 
 
-def to_webp(png_path, out_path, resize):
+def to_webp(png_path, out_path, resize, crop=None):
     size = ['-resize', f'{SIZE}x{SIZE}'] if resize else []
+    if crop:
+        x, y, edge = crop
+        size = ['-crop', f'{edge}x{edge}+{x}+{y}', '+repage', *size]
     subprocess.run([MAGICK, str(png_path), *size, '-quality', str(QUALITY),
                     '-define', 'webp:alpha-quality=100', '-define', 'webp:method=6', str(out_path)],
                    check=True)
@@ -395,11 +430,16 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     count = total = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for name, (w, h, rgba) in SOURCES[key](game, key):
-            tmp_png = Path(tmp) / f'{name}.png'
-            tmp_png.write_bytes(png(w, h, rgba))
+        for name, image in SOURCES[key](game, key):
             out = out_dir / f'{name}.webp'
-            to_webp(tmp_png, out, game['resize'])
+            if isinstance(image[0], Path):
+                # An image ImageMagick reads itself, and the square to take.
+                to_webp(image[0], out, game['resize'], image[1])
+            else:
+                w, h, rgba = image
+                tmp_png = Path(tmp) / f'{name}.png'
+                tmp_png.write_bytes(png(w, h, rgba))
+                to_webp(tmp_png, out, game['resize'])
             count += 1
             total += out.stat().st_size
     print(f'{count} portraits -> {out_dir} ({total / 1e6:.1f} MB)', file=sys.stderr)
