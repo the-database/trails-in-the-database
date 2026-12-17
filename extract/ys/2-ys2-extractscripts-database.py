@@ -1,0 +1,440 @@
+"""Extract Ys II Chronicles (game 2) dialogue into ys2.sql.
+
+English is the Steam "Ys I & II Chronicles+" (2013), Japanese the Japanese
+Windows "Ys I&II Chronicles" (2009); the Steam release has no Japanese.
+`YS2_DATA` (default ~/Documents/programming/Falcom/data/ys2) holds:
+
+  en/ys2_libre.ys2  the Steam release/ys2_libre.ys2
+  en/ys2plus.exe    the Steam game program
+  jp/libre.ys2      the Japanese disc's YsC/DATA2/libre.ys2
+
+libre.ys2 is all of the game's text and event scripts. It is scrambled: a
+u32 seed and a u32 length, then that many bytes, from each of which the top
+16 bits of seed = seed * 0x3D09 (mod 2^32) are subtracted. The result starts
+"ASN" and has six sections; the u32 at 0xC + 4k is section k's offset (from
+8). A section is a u16 kind, a u16 count, a u32 size, count u32 offsets and
+the entries. Section 1 is the event bytecode (one entry per script),
+section 5 the text records.
+
+A text record is a u16 length, a u16 flag word, then u16 fields for some
+flags (0x4000, 0x8000, 0x2000, in that order; 0x1000 adds two) and the text,
+NUL-terminated. English is cp932 (all ASCII but for ♪). Japanese packs its
+text: half-width katakana stand for hiragana (with ﾞ and ﾟ for voiced
+sounds), and bytes 0x01-0x1F for the characters in CONTROL_CHARS (a table in
+the Japanese program); 0x0A is a line break. Records 14-114 are character
+names, 115-336 menus, profiles and the bestiary, then dialogue; 3018-3157 in
+English are an untranslated developers' menu and are left out.
+
+A line is shown by bytecode opcode 0x8D: a u16 actor and a u16 record. The
+actor's name is a record number in a table of 16-byte entries in the game
+program (the u16 at +2), found through the instruction in the 0x8D handler
+that reads it. Actor 0 is narration; villagers and monsters have no name.
+
+A record's 0x4000 field names its next page, which is stored before it
+(4205 "Adol, where've you been?" -> 4204 -> 4203), so the call names the
+first page and the rest take its speaker and follow it. A choice is its
+answers (flag 0x2000), last first, then the question; it is shown question
+first. About 1,500 lines, mostly the gift and fire-magic reactions from
+record 4200 on, are picked by the program, not by a call; runs of ten or more
+go in "reactions" files with no speaker, shorter runs stay in their
+conversation. Roo speech (#R#) is in a Roo font, with 1 for a space.
+
+The two languages' message calls are in the same order, so they pair
+records; the records between two such pairs are aligned by their headers,
+and where those don't match a record gets a row in its language only (the
+Japanese has 20 more lines).
+
+Ys II has no script files. As for Ys I, a "file" is a run of conversations
+(consecutive records shown by one script) led by the same character, named
+after its first record and that character ("0874_banoa"); its place name is
+the character's name.
+
+Writes ys2.sql, ys2-places.sql and ys2-game.sql to the current directory.
+"""
+
+import collections
+import difflib
+import os
+import re
+import struct
+import sys
+import unicodedata
+from pathlib import Path
+
+GAME_ID = 2
+GAME_ROW = ('Ys II Chronicles', 'Ys II Chronicles', 'イースII クロニクルズ')
+
+ROOT = Path(os.environ.get('YS2_DATA', Path.home() / 'Documents' / 'programming' / 'Falcom' / 'data' / 'ys2'))
+EN_LIBRE, EN_EXE, JP_LIBRE = ROOT / 'en' / 'ys2_libre.ys2', ROOT / 'en' / 'ys2plus.exe', ROOT / 'jp' / 'libre.ys2'
+ENC = 'cp932'
+
+SEED_MUL = 0x3D09
+SCRIPTS, TEXTS = 1, 5
+MSG_OP = 0x8D
+FLAG_LINK, FLAG_CHOICE, FLAG_ID, FLAG_POS = 0x4000, 0x8000, 0x2000, 0x1000
+NAME_FIRST, NAME_LAST = 14, 114
+FIRST_DIALOGUE = 337
+DEBUG_EN = range(3018, 3158)
+NARRATION = 0
+ACTOR_ENTRY = 16
+# In the 0x8D handler: shl ebp, 4; lea edx, [esp+10h]; movzx ecx, word [ebp + table + 2]
+ACTOR_LOOKUP = re.compile(rb'\xc1\xe5\x04\x8d\x54\x24\x10\x0f\xb7\x8d(.{4})', re.S)
+# Bytes 0x00-0x1F of the Japanese text, from a table at file offset 0xF77D8 of the
+# Japanese ys2c.exe (0x0A, a line break, is ※ there).
+CONTROL_CHARS = '　がじずぜぞだでど※\nばッ※アイラスマリルンダド…人魔物女神殿村'
+
+ROO_RE = re.compile(r'#R#(.*?)(?:#R#|$)', re.S)
+REACTIONS = ('reactions', 'Reactions', '反応')
+REACTION_MIN = 10
+CODE_RE = re.compile(r'#[A-Za-z]\d*#')
+WHITESPACE_RE = re.compile(r'\s+')
+
+
+# --- libre.ys2 --------------------------------------------------------------
+
+def decrypt(path):
+    data = bytearray(path.read_bytes())
+    seed, n = struct.unpack_from('<II', data, 0)
+    for i in range(n):
+        seed = seed * SEED_MUL & 0xFFFFFFFF
+        data[8 + i] = data[8 + i] - (seed >> 16) & 0xFF
+    data = bytes(data[8:8 + n])
+    if data[:3] != b'ASN':
+        raise SystemExit(f'{path}: not a libre.ys2')
+    return data
+
+
+def section(data, k):
+    """Section k's entries as byte strings."""
+    pos = 8 + struct.unpack_from('<I', data, 0xC + 4 * k)[0]
+    _, n, size = struct.unpack_from('<HHI', data, pos - 8)
+    offsets = list(struct.unpack_from(f'<{n}I', data, pos)) + [size - 8 - 4 * n]
+    base = pos + 4 * n
+    return [data[base + offsets[i]:base + offsets[i + 1]] for i in range(n)]
+
+
+def parse_record(rec):
+    """(flag word, link field, raw text) of a text record."""
+    if len(rec) < 4:
+        return 0, 0, b''
+    flags = struct.unpack_from('<H', rec, 2)[0]
+    pos, link = 4, 0
+    if flags & FLAG_LINK:
+        link = struct.unpack_from('<H', rec, pos)[0]
+        pos += 2
+    pos += 2 * bool(flags & FLAG_CHOICE) + 2 * bool(flags & FLAG_ID) + 4 * bool(flags & FLAG_POS)
+    return flags, link, rec[pos:].split(b'\0')[0]
+
+
+def decode_jp(raw):
+    out, i = [], 0
+    while i < len(raw):
+        c = raw[i]
+        if c < 0x20:
+            out.append(CONTROL_CHARS[c])
+            i += 1
+        elif 0x81 <= c <= 0x9F or 0xE0 <= c <= 0xFC:
+            out.append(raw[i:i + 2].decode(ENC, 'replace'))
+            i += 2
+        elif 0xA1 <= c <= 0xDF:
+            ch = unicodedata.normalize('NFKC', bytes([c]).decode(ENC))
+            if c in (0xDE, 0xDF) and out:
+                ch = unicodedata.normalize('NFC', out.pop() + ('゙' if c == 0xDE else '゚'))
+            elif 'ァ' <= ch <= 'ン':
+                ch = chr(ord(ch) - 0x60)
+            out.append(ch)
+            i += 1
+        else:
+            out.append(chr(c))
+            i += 1
+    return ''.join(out)
+
+
+def message_calls(scripts, n_records):
+    """[(script, actor, record)] for every 0x8D in the bytecode, in order."""
+    out = []
+    for s, code in enumerate(scripts):
+        for m in re.finditer(rb'\x8d(..)(..)', code, re.S):
+            actor, record = struct.unpack('<HH', m.group(1) + m.group(2))
+            if actor < 0x400 and NAME_FIRST <= record < n_records:
+                out.append((s, actor, record))
+    return out
+
+
+def va_to_offset(data, va):
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    n_sections, opt_size = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
+    rva = va - struct.unpack_from('<I', data, pe + 24 + 28)[0]
+    for k in range(n_sections):
+        vsize, vaddr, rsize, raw = struct.unpack_from('<4I', data, pe + 24 + opt_size + 40 * k + 8)
+        if vaddr <= rva < vaddr + max(vsize, rsize):
+            return raw + rva - vaddr
+    raise ValueError(hex(va))
+
+
+def actor_names(exe):
+    """{actor: name record} from the table opcode 0x8D reads names from."""
+    data = exe.read_bytes()
+    m = ACTOR_LOOKUP.search(data)
+    if not m:
+        raise SystemExit(f'{exe}: no actor table')
+    base = va_to_offset(data, struct.unpack('<I', m.group(1))[0] - 2)
+    out, empty, a = {}, 0, 1
+    while empty < 32:
+        rec = struct.unpack_from('<H', data, base + ACTOR_ENTRY * a + 2)[0]
+        if NAME_FIRST <= rec <= NAME_LAST:
+            out[a], empty = rec, 0
+        else:
+            empty += 1
+        a += 1
+    return out
+
+
+# --- Pairing ----------------------------------------------------------------
+
+def signature(i, rec):
+    flags, link, _ = parse_record(rec)
+    return flags, (link - i) if link and abs(link - i) < 5 else bool(link)
+
+
+def pair(en_recs, jp_recs, en_calls, jp_calls):
+    """[(en record|None, jp record|None)] in English order."""
+    sm = difflib.SequenceMatcher(None, [a for _, a, _ in en_calls], [a for _, a, _ in jp_calls],
+                                 autojunk=False)
+    anchors = {}
+    for b in sm.get_matching_blocks():
+        for k in range(b.size):
+            anchors.setdefault(en_calls[b.a + k][2], jp_calls[b.b + k][2])
+    # Keep anchors that increase in both languages.
+    chain, last_j = [(-1, -1)], -1
+    for e in sorted(anchors):
+        j = anchors[e]
+        if j > last_j:
+            chain.append((e, j))
+            last_j = j
+    chain.append((len(en_recs), len(jp_recs)))
+    out = []
+    for (e0, j0), (e1, j1) in zip(chain, chain[1:]):
+        es, js = list(range(e0 + 1, e1)), list(range(j0 + 1, j1))
+        if len(es) == len(js):
+            out += list(zip(es, js))
+        else:
+            inner = difflib.SequenceMatcher(None, [signature(i, en_recs[i]) for i in es],
+                                            [signature(i, jp_recs[i]) for i in js], autojunk=False)
+            for t, a1, a2, b1, b2 in inner.get_opcodes():
+                if t == 'equal' or (t == 'replace' and a2 - a1 == b2 - b1):
+                    out += list(zip(es[a1:a2], js[b1:b2]))
+                else:
+                    out += [(x, None) for x in es[a1:a2]] + [(None, x) for x in js[b1:b2]]
+        if e1 < len(en_recs):
+            out.append((e1, j1))
+    return out
+
+
+def chains(recs):
+    """{record: (first page, position)}: a record's link field names its next page."""
+    nxt = {}
+    for i, rec in enumerate(recs):
+        link = parse_record(rec)[1]
+        if link and link != i:
+            nxt[i] = link
+    linked_to = set(nxt.values())
+    out = {}
+    for i in range(len(recs)):
+        if i in linked_to:
+            continue
+        k, pos = i, 0
+        while k is not None and k not in out:
+            out[k] = (i, pos)
+            pos += 1
+            k = nxt.get(k)
+    return out
+
+
+# --- Output -----------------------------------------------------------------
+
+def clean_lines(text):
+    # Roo speech is in a Roo font, with 1 for a space and 2 for an apostrophe.
+    text = ROO_RE.sub(lambda m: m.group(1).replace('1', ' ').replace('2', "'"), text)
+    lines = [line.strip(' 　') for line in CODE_RE.sub('', text).split('\n')]
+    return [line for line in lines if line]
+
+
+def render(lines, html):
+    return '<br/>'.join(lines) if html else WHITESPACE_RE.sub(' ', ' '.join(lines)).strip()
+
+
+def slug(name):
+    return re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
+
+
+def sql(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def main():
+    err = sys.stderr
+    en_data, jp_data = decrypt(EN_LIBRE), decrypt(JP_LIBRE)
+    en_recs, jp_recs = section(en_data, TEXTS), section(jp_data, TEXTS)
+    en_calls = message_calls(section(en_data, SCRIPTS), len(en_recs))
+    jp_calls = message_calls(section(jp_data, SCRIPTS), len(jp_recs))
+    names = actor_names(EN_EXE)
+
+    def first_call(calls):
+        out = {}
+        for s, actor, rec in calls:
+            out.setdefault(rec, (s, actor))
+        return out
+    en_by, jp_by = first_call(en_calls), first_call(jp_calls)
+
+    def en_text(i):
+        return parse_record(en_recs[i])[2].decode(ENC, 'replace')
+
+    def jp_text(i):
+        return decode_jp(parse_record(jp_recs[i])[2])
+
+    def name(actor, lang):
+        rec = names.get(actor)
+        if rec is None:
+            return ''
+        return clean_lines(en_text(rec) if lang == 'en' else jp_text(rec))[0]
+
+    stats = collections.Counter()
+    pairs = pair(en_recs, jp_recs, en_calls, jp_calls)
+    en_chain, jp_chain = chains(en_recs), chains(jp_recs)
+
+    def shown(e, j):
+        """(script, actor) of the message call showing this record's first page, or None."""
+        if e is not None and en_chain.get(e, (e, 0))[0] in en_by:
+            return en_by[en_chain[e][0] if e in en_chain else e]
+        if j is not None and jp_chain.get(j, (j, 0))[0] in jp_by:
+            return jp_by[jp_chain[j][0] if j in jp_chain else j]
+        return None
+
+    # Display order: each page chain in the place of its first page.
+    jp_first_to_en = {}
+    for e, j in pairs:
+        if e is not None and j is not None:
+            jp_first_to_en.setdefault(jp_chain.get(j, (j, 0))[0], en_chain.get(e, (e, 0))[0])
+    items, key = [], (0, 0, 0)
+    for e, j in pairs:
+        if e is not None:
+            first, pos = en_chain.get(e, (e, 0))
+            key = (first, pos, 0)
+        else:
+            first, pos = jp_chain.get(j, (j, 0))
+            key = (jp_first_to_en[first], pos, 1) if first in jp_first_to_en else key[:2] + (1,)
+        items.append((key, e, j))
+    items.sort(key=lambda item: item[0])
+    items = [(e, j) for _, e, j in items]
+
+    def flags(e, j):
+        return parse_record(en_recs[e] if e is not None else jp_recs[j])[0]
+
+    # A choice is stored as its answers (flag 0x2000), last first, then its question
+    # (no high flags); show the question first.
+    menu, i = set(), 0
+    while i < len(items):
+        k = i
+        while k < len(items) and flags(*items[k]) & FLAG_ID:
+            k += 1
+        if k > i and k < len(items) and not flags(*items[k]) & 0xF000:
+            items[i:k + 1] = [items[k]] + items[i:k][::-1]
+            menu.update(items[i:k + 1])
+        i = k + 1 if k > i else i + 1
+
+    segments = []   # [script or None, [(e, j, actor)]]
+    for e, j in items:
+        if e is not None and e in DEBUG_EN:
+            continue
+        called = shown(e, j)
+        if (e if e is not None else j) < FIRST_DIALOGUE and not called:
+            continue
+        if e is not None and j is not None:
+            en_call = en_by.get(en_chain.get(e, (e, 0))[0])
+            jp_call = jp_by.get(jp_chain.get(j, (j, 0))[0])
+            if en_call and jp_call and en_call[1] != jp_call[1]:
+                stats['speaker mismatch'] += 1
+        script, actor = called if called else (None, None)
+        if (e, j) in menu and segments:
+            script = segments[-1][0]
+        if not segments or segments[-1][0] != script:
+            segments.append([script, []])
+        segments[-1][1].append((e, j, actor))
+
+    files = []   # [fname, lead, lines]
+    for script, lines in segments:
+        first = next(x for x in (lines[0][0], lines[0][1]) if x is not None)
+        if script is None:
+            if len(lines) >= REACTION_MIN or not files:
+                files.append([f'{first:04d}_{REACTIONS[0]}', REACTIONS, list(lines)])
+            else:
+                files[-1][2] += lines
+            continue
+        talkers = collections.Counter(a for _, _, a in lines if a in names)
+        lead = talkers.most_common(1)[0][0] if talkers else None
+        if files and files[-1][1] is not REACTIONS and (lead is None or lead == files[-1][1]):
+            files[-1][2] += lines
+            continue
+        files.append([f'{first:04d}_{slug(name(lead, "en")) if lead else "narration"}', lead, list(lines)])
+
+    rows, places = [], {}
+    for fname, lead, lines in files:
+        row = 0
+        for e, j, actor in lines:
+            en_lines = clean_lines(en_text(e)) if e is not None else []
+            jp_lines = clean_lines(jp_text(j)) if j is not None else []
+            if not en_lines and not jp_lines:
+                continue
+            if not en_lines or not jp_lines:
+                stats['one-language rows'] += 1
+            if actor is None:
+                stats['not shown by a message call'] += 1
+            row += 1
+            rows.append((GAME_ID, fname, 1, row, name(actor, 'en'), render(en_lines, False),
+                         render(en_lines, True), name(actor, 'ja'), render(jp_lines, False),
+                         render(jp_lines, True), '', ''))
+        if row:
+            stats['files'] += 1
+            if lead is REACTIONS:
+                places[fname] = REACTIONS[1:]
+            elif lead is not None:
+                places[fname] = (name(lead, 'en'), name(lead, 'ja'))
+
+    cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+    out = [f'delete from script where game_id = {GAME_ID};\n']
+    for r in rows:
+        stats['no English'] += not r[5]
+        stats['no Japanese'] += not r[8]
+        stats['no speaker'] += not r[4]
+        stats['leftover markup'] += bool(re.search(r'#[A-Za-z]\d*#|[\x00-\x09\x0b-\x1f]', r[5] + r[8]))
+        out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
+    Path('ys2.sql').write_text(''.join(out), encoding='utf-8')
+    place_sql = [f'delete from file where game_id = {GAME_ID};\n']
+    for fname, (eng, jpn) in sorted(places.items()):
+        place_sql.append('insert into file (game_id, fname, place_name_eng, place_name_jpn) values\n'
+                         f'({sql(GAME_ID)},{sql(fname)},{sql(eng)},{sql(jpn)});\n')
+    Path('ys2-places.sql').write_text(''.join(place_sql), encoding='utf-8')
+    Path('ys2-game.sql').write_text(
+        'insert into game (id, title_eng, title_jpn_roman, title_jpn) values\n'
+        f'({sql(GAME_ID)},{",".join(sql(v) for v in GAME_ROW)})\n'
+        'on conflict (id) do update set\n'
+        '  title_eng = excluded.title_eng,\n'
+        '  title_jpn_roman = excluded.title_jpn_roman,\n'
+        '  title_jpn = excluded.title_jpn;\n', encoding='utf-8')
+
+    print(f'{len(en_recs)} English and {len(jp_recs)} Japanese records; {len(en_calls)} and '
+          f'{len(jp_calls)} message calls; {len(rows)} rows in {stats["files"]} files; '
+          f'{len(places)} place rows', file=err)
+    print(f'rows with no English: {stats["no English"]}; with no Japanese: {stats["no Japanese"]} '
+          f'(one-language rows: {stats["one-language rows"]}); with no speaker: {stats["no speaker"]} '
+          f'({stats["not shown by a message call"]} not shown by a message call); '
+          f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}',
+          file=err)
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+    main()

@@ -51,6 +51,24 @@ has no script files, so a "file" here is a run of conversations led by one
 character, named after them ("0412_doctor_bludo"), and that name is its
 place name. Rows without a speaker are narration and menu choices.
 
+## Ys II Chronicles (game 2)
+
+English from the Steam release, Japanese from the same disc as Ys I. Put
+three files in `~/Documents/programming/Falcom/data/ys2` (or `YS2_DATA`):
+
+```
+en/ys2_libre.ys2  # the Steam release/ys2_libre.ys2
+en/ys2plus.exe    # the Steam ys2plus.exe
+jp/libre.ys2      # the disc's YsC/DATA2/libre.ys2
+python 2-ys2-extractscripts-database.py   # -> ys2.sql, ys2-places.sql, ys2-game.sql
+```
+
+`libre.ys2` holds all the text and the event bytecode, scrambled; speakers
+come from the bytecode's message calls and a name table in the Steam program.
+The docstring describes the format. Files are grouped as for Ys I. About 1,500
+lines the program picks itself (mostly gift and fire-magic reactions) have no
+speaker and go in "reactions" files.
+
 ## Ys: The Oath in Felghana (game 3)
 
 Felghana's archives unpack the same way, into
@@ -138,7 +156,7 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 
 Then load each game (game row first: `script` and `file` reference it; the
 other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
-`felghana*.sql` and `ys1*.sql`)
+`felghana*.sql`, `ys1*.sql` and `ys2*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
