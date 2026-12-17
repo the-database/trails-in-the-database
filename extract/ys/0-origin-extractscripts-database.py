@@ -28,7 +28,10 @@ is whoever the talk script is for (`talkc220` -> CAST_C220). 0 is narration.
 
 Text: `\\n` breaks lines, `<color:..>`, `<scale:..>` and `<roo>` (the Roo's
 font) are dropped. Japanese Roo speech is a letter cipher, `<ext:12>` = a
-.. `<ext:37>` = z, rendered as the letters. Dialogue choices (Menu_Select),
+.. `<ext:37>` = z, rendered as the letters. Roo speech (a `<roo>` message in
+English, one with `<ext:..>` letters in Japanese) is drawn in the Roo font,
+which the player can't read, so the site's HTML blurs it until clicked
+(ROO_HTML). Dialogue choices (Menu_Select),
 item messages and the system notices of SKIP_FILE_RE's scripts are left out.
 Place names exist only in the English program, so there are none.
 
@@ -72,6 +75,7 @@ SKIP_FILE_RE = re.compile(r'^(grow|clear_event|save|get_dash|get_2stepjump)')
 TAG_RE = re.compile(r'<[^>]*>')
 EXT_RE = re.compile(r'<ext:(\d+)>')
 WHITESPACE_RE = re.compile(r'\s+')
+ROO_HTML = '<span class="roo" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
 TALK_FILE_RE = re.compile(r'^talk([cm]\d{3})')
 CAST_CODE_RE = re.compile(r'^CAST_[A-Z](\d{3})$')
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
@@ -140,6 +144,14 @@ def messages(path):
             out.append((offset, args[0], args[2] if isinstance(args[2], str) else None, args[3],
                         args[1]))
     return out
+
+
+def is_roo(text):
+    return '<roo>' in text or bool(EXT_RE.search(text))
+
+
+def roo_html(lines, roo):
+    return '<br/>'.join(ROO_HTML.format(line) if roo else line for line in lines)
 
 
 def clean_lines(text):
@@ -303,9 +315,10 @@ def main():
                 if not eng or not jpn:
                     unknown[(slot, stem) if slot == PLAYER_SLOT else slot] += 1
             row += 1
+            stats['roo lines'] += is_roo(e[3])
             rows.append((GAME_ID, fname, scene, row, eng, ' '.join(en_lines),
-                         '<br/>'.join(en_lines), jpn, ' '.join(jp_lines),
-                         '<br/>'.join(jp_lines), '', icon))
+                         roo_html(en_lines, is_roo(e[3])), jpn, ' '.join(jp_lines),
+                         roo_html(jp_lines, is_roo(j[3])), '', icon))
         stats['files'] += bool(row)
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '

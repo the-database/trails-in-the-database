@@ -37,7 +37,8 @@ answers (flag 0x2000), last first, then the question; it is shown question
 first. About 1,500 lines, mostly the gift and fire-magic reactions from
 record 4200 on, are picked by the program, not by a call; runs of ten or more
 go in "reactions" files with no speaker, shorter runs stay in their
-conversation. Roo speech (#R#) is in a Roo font, with 1 for a space.
+conversation. Roo speech (#R#) is in a Roo font, with 1 for a space; the
+site's HTML blurs it until clicked (ROO_HTML).
 
 The two languages' message calls are in the same order, so they pair
 records; the records between two such pairs are aligned by their headers,
@@ -94,7 +95,12 @@ ACTOR_LOOKUP = re.compile(rb'\xc1\xe5\x04\x8d\x54\x24\x10\x0f\xb7\x8d(.{4})', re
 # Japanese ys2c.exe (0x0A, a line break, is ※ there).
 CONTROL_CHARS = '　がじずぜぞだでど※\nばッ※アイラスマリルンダド…人魔物女神殿村'
 
-ROO_RE = re.compile(r'#R#(.*?)(?:#R#|$)', re.S)
+# Roo speech: #R#...#R#, or closed by a lone # or the record's end.
+ROO_RE = re.compile(r'#R#(.*?)(?:#R#|#|$)', re.S)
+# Roo speech in the site's HTML: blurred until clicked (it is drawn in the
+# game's Roo alphabet, which the player can't read).
+ROO_HTML = '<span class="roo" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
+ROO_START, ROO_END = '\x01', '\x02'
 REACTIONS = ('reactions', 'Reactions', '反応')
 REACTION_MIN = 10
 CODE_RE = re.compile(r'#[A-Za-z]\d*#')
@@ -289,14 +295,21 @@ def chains(recs):
 # --- Output -----------------------------------------------------------------
 
 def clean_lines(text):
-    # Roo speech is in a Roo font, with 1 for a space and 2 for an apostrophe.
-    text = ROO_RE.sub(lambda m: m.group(1).replace('1', ' ').replace('2', "'"), text)
+    # Roo speech is in a Roo font, with 1 for a space and 2 for an apostrophe;
+    # each of its lines is marked (ROO_START/ROO_END) for render.
+    def roo(m):
+        words = m.group(1).replace('1', ' ').replace('2', "'")
+        return '\n'.join(ROO_START + line.strip(' 　') + ROO_END for line in words.split('\n'))
+    text = ROO_RE.sub(roo, text)
     lines = [line.strip(' 　') for line in CODE_RE.sub('', text).split('\n')]
-    return [line for line in lines if line]
+    return [line for line in lines if line.strip(ROO_START + ROO_END)]
 
 
 def render(lines, html):
-    return '<br/>'.join(lines) if html else WHITESPACE_RE.sub(' ', ' '.join(lines)).strip()
+    if html:
+        return re.sub(f'{ROO_START}(.*?){ROO_END}', lambda m: ROO_HTML.format(m.group(1)), '<br/>'.join(lines))
+    text = ' '.join(lines).replace(ROO_START, '').replace(ROO_END, '')
+    return WHITESPACE_RE.sub(' ', text).strip()
 
 
 def slug(name):
@@ -332,7 +345,7 @@ def main():
         rec = names.get(actor)
         if rec is None:
             return ''
-        return clean_lines(en_text(rec) if lang == 'en' else jp_text(rec))[0]
+        return render(clean_lines(en_text(rec) if lang == 'en' else jp_text(rec))[:1], False)
 
     if not PORTRAIT_DIR.is_dir():
         print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys2 here first for portraits', file=err)

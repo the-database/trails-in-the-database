@@ -41,6 +41,8 @@ The extractor only reads `map/**/*.xso` and `misc/`. Its docstring describes
 the compiled script format, which Felghana and Ys VI share. About 1% of rows
 have no speaker: the protagonist's lines in a branch for "anyone but
 Yunica". There are no place names (they exist only in the English program).
+Roo speech (about 240 rows) is in the Roo's own script in the game, so its
+HTML is a `<span class="roo">` that the site blurs until clicked.
 
 Portraits: each line names a face of its speaker, an image in the
 character's `ani/f_<cast>.aia` in `data.ni`. `ys-portraits.py` reads them
@@ -110,7 +112,8 @@ python 2-ys2-extractscripts-database.py   # -> ys2.sql, ys2-places.sql, ys2-game
 come from the bytecode's message calls and a name table in the Steam program.
 The docstring describes the format. Files are grouped as for Ys I. About 1,500
 lines the program picks itself (mostly gift and fire-magic reactions) have no
-speaker and go in "reactions" files.
+speaker and go in "reactions" files. Roo speech (#R#, about 20 rows) is
+marked as for Origin, blurred on the site until clicked.
 
 Portraits: as for Ys I, in both sets of art. Ys II's people are drawn in its
 shop scenes (Lilia at home, her mother Banoa, Guido, Jade, Nurse Sarina,
