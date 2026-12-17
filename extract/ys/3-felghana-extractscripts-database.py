@@ -34,6 +34,12 @@ Places are the map names in `map/scenelist.sl` (a u32 count at 4, then
 232-byte entries: the map folder at +4, its name at +84). They are the
 developers' names ("Town Road", "Quarry 1-2"), translated.
 
+The face argument (-1 for none) picks the portrait: an animation of the
+speaker's `ani/f_<digits of the cast code>.aia` in data_us.ni (f_200 for
+CAST_C200, Elena). `ys-portraits.py felghana` converts those to
+`itp/3/f_<digits>_<face>.webp`; run it first, in the same directory, and
+pc_icon_html names the ones it wrote.
+
 Writes felghana.sql, felghana-places.sql and felghana-game.sql to the
 current directory.
 """
@@ -74,6 +80,11 @@ RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '', '', ''
 RUBY_TAG_RE = re.compile(r'([\u3400-\u9fff々〆ヶ]+)<ruby:-?\d+,\d+>(.*?)<endruby>')
 RUBY_MARK_RE = re.compile(f'{RUBY_OPEN}(.*?){RUBY_SEP}(.*?){RUBY_CLOSE}')
 TAG_RE = re.compile(r'<[^>]*>')
+CAST_CODE_RE = re.compile(r'^CAST_([A-Z])(\d{3})$')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+# Cast codes whose face file isn't named after their digits (none here).
+FACE_FILES = {}
 WHITESPACE_RE = re.compile(r'\s+')
 
 SCENE_ENTRY, SCENE_DIR, SCENE_NAME = 232, 4, 84
@@ -110,7 +121,7 @@ def disassemble(path):
 def blocks(path):
     """The script split at its jumps and other non-calls, as
     [(signature, messages)]: the block's other calls and how it ends, and its
-    dialogue as (slot, name or None, text)."""
+    dialogue as (slot, name or None, text, face)."""
     code, strings = disassemble(path)
 
     def string(i):
@@ -119,7 +130,8 @@ def blocks(path):
     out, calls, msgs = [], [], []
     for _, func, args in code:
         if func == WINDOW_MSG and len(args) == 4 and string(args[3]) is not None:
-            msgs.append((args[0], string(args[2]) if args[2] != -1 else None, string(args[3])))
+            msgs.append((args[0], string(args[2]) if args[2] != -1 else None, string(args[3]),
+                         args[1]))
         elif func is not None:
             calls.append((func, tuple(args)))
         else:
@@ -185,6 +197,15 @@ def cast_names(root):
     return names
 
 
+def cast_codes(root):
+    """Codes of castinfo.dat's entries (CAST_C200)."""
+    data = (root / 'misc' / 'castinfo.dat').read_bytes()
+    n, = struct.unpack_from('<I', data, 12)
+    size = 512
+    return [data[16 + i * size:16 + i * size + 16].split(b'\0')[0].decode(ENC, 'replace')
+            for i in range(n)]
+
+
 def scene_names(root):
     """Map folder name (s_0100) -> its name in scenelist.sl."""
     data = (root / 'map' / 'scenelist.sl').read_bytes()
@@ -213,8 +234,23 @@ def main():
     def cast_name(slot, lang):
         return names[lang][slot] if 0 <= slot < len(names[lang]) else ''
 
+    codes = cast_codes(JP_ROOT)
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py felghana here first for portraits', file=err)
+
+    def portrait(slot, face):
+        m = CAST_CODE_RE.match(codes[slot]) if 0 <= slot < len(codes) else None
+        if not m or face < 0:
+            return ''
+        name = f'f_{FACE_FILES.get(m.group(1) + m.group(2), m.group(2))}_{face:02d}'
+        if not (PORTRAIT_DIR / f'{name}.webp').exists():
+            no_image[name] += 1
+            return ''
+        return PORTRAIT_HTML.format(game=GAME_ID, name=name)
+
     stats = collections.Counter()
     unknown = collections.Counter()
+    no_image = collections.Counter()
     seen_content = set()
     rows, places = [], {}
     for en_path in sorted((EN_ROOT / 'map').rglob('*.xso')):
@@ -244,9 +280,11 @@ def main():
             if not e or not j:
                 stats['one-language rows'] += 1
             slot, en_name, jp_name = (e or j)[0], e and e[1], j and j[1]
+            icon = ''
             if slot == NARRATION_SLOT and not (en_name or jp_name):
                 eng = jpn = ''
             else:
+                icon = portrait(slot, (j or e)[3])
                 eng = en_name.strip() if en_name else cast_name(slot, 'en')
                 jpn = jp_name.strip() if jp_name else cast_name(slot, 'ja')
                 if not eng or not jpn:
@@ -254,7 +292,7 @@ def main():
             row += 1
             rows.append((GAME_ID, fname, 1, row, eng, render(en_lines, False),
                          render(en_lines, True), jpn, render(jp_lines, False),
-                         render(jp_lines, True), '', ''))
+                         render(jp_lines, True), '', icon))
         if row:
             stats['files'] += 1
             if scenes['en'].get(folder) and scenes['ja'].get(folder):
@@ -266,6 +304,7 @@ def main():
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
+        stats['portraits'] += bool(r[11])
         stats['leftover markup'] += bool(re.search(r'[<>]|\\[nx]', r[5] + r[8]))
         out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
     Path('felghana.sql').write_text(''.join(out), encoding='utf-8')
@@ -288,6 +327,8 @@ def main():
     print(f'rows with no English: {stats["no English"]}; with no Japanese: '
           f'{stats["no Japanese"]} (one-language rows: {stats["one-language rows"]}); with leftover markup: '
           f'{stats["leftover markup"]}; bug lines dropped: {stats["bug lines"]}', file=err)
+    print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
+          f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
 

@@ -30,6 +30,13 @@ and item messages are other functions and are left out.
 Places are the map names in `map/scenelist.sl` (a u32 count at 4, then
 232-byte entries: the map folder at +4, its name at +84).
 
+The face argument (-1 for none) picks the portrait: an animation of the
+speaker's `ani/f<digits of the cast code>.aia` in data.ni (f220 for
+CAST_C220, Olha), except that the three speaking casts of the M (model)
+series use their character's older C cast's face (FACE_FILES).
+`ys-portraits.py ys6` converts those to `itp/6/f_<digits>_<face>.webp`; run
+it first, in the same directory, and pc_icon_html names the ones it wrote.
+
 Writes ys6.sql, ys6-places.sql and ys6-game.sql to the current directory.
 """
 
@@ -73,6 +80,13 @@ RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '', '', ''
 RUBY_TAG_RE = re.compile(r'([\u3400-\u9fff々〆ヶ]+)<ruby:-?\d+,\d+>(.*?)<endruby>')
 RUBY_MARK_RE = re.compile(f'{RUBY_OPEN}(.*?){RUBY_SEP}(.*?){RUBY_CLOSE}')
 TAG_RE = re.compile(r'<[^>]*>')
+CAST_CODE_RE = re.compile(r'^CAST_([A-Z])(\d{3})$')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+# Casts whose face file isn't named after their digits: Ernst, Gash and the
+# Romun soldiers speak as M (model) casts but have the faces of their older C
+# casts, 旧エルンスト (C230), 旧ガッシュ (C320) and 旧ロムン軍兵士 (C790).
+FACE_FILES = {'M680': '230', 'M690': '320', 'M700': '790'}
 WHITESPACE_RE = re.compile(r'\s+')
 
 SCENE_ENTRY, SCENE_DIR, SCENE_NAME = 232, 4, 84
@@ -109,7 +123,7 @@ def disassemble(path):
 def blocks(path):
     """The script split at its jumps and other non-calls, as
     [(signature, messages)]: the block's other calls and how it ends, and its
-    dialogue as (slot, name or None, text)."""
+    dialogue as (slot, name or None, text, face)."""
     code, strings = disassemble(path)
 
     def string(i):
@@ -118,7 +132,8 @@ def blocks(path):
     out, calls, msgs = [], [], []
     for _, func, args in code:
         if func == WINDOW_MSG and len(args) == 4 and string(args[3]) is not None:
-            msgs.append((args[0], string(args[2]) if args[2] != -1 else None, string(args[3])))
+            msgs.append((args[0], string(args[2]) if args[2] != -1 else None, string(args[3]),
+                         args[1]))
         elif func is not None:
             calls.append((func, tuple(args)))
         else:
@@ -213,6 +228,14 @@ def cast_names(root):
     return names
 
 
+def cast_codes(root):
+    """Codes of castinfo.dat's entries (CAST_C200)."""
+    data = (root / 'misc' / 'castinfo.dat').read_bytes()
+    size, n = struct.unpack_from('<II', data, 8)
+    return [data[16 + i * size:16 + i * size + 16].split(b'\0')[0].decode(ENC, 'replace')
+            for i in range(n)]
+
+
 def scene_names(root):
     """Map folder name (s_0100) -> its name in scenelist.sl."""
     data = (root / 'map' / 'scenelist.sl').read_bytes()
@@ -241,8 +264,23 @@ def main():
     def cast_name(slot, lang):
         return names[lang][slot] if 0 <= slot < len(names[lang]) else ''
 
+    codes = cast_codes(JP_ROOT)
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys6 here first for portraits', file=err)
+
+    def portrait(slot, face):
+        m = CAST_CODE_RE.match(codes[slot]) if 0 <= slot < len(codes) else None
+        if not m or face < 0:
+            return ''
+        name = f'f_{FACE_FILES.get(m.group(1) + m.group(2), m.group(2))}_{face:02d}'
+        if not (PORTRAIT_DIR / f'{name}.webp').exists():
+            no_image[name] += 1
+            return ''
+        return PORTRAIT_HTML.format(game=GAME_ID, name=name)
+
     stats = collections.Counter()
     unknown = collections.Counter()
+    no_image = collections.Counter()
     seen_content = set()
     rows, places = [], {}
     for en_path in sorted((EN_ROOT / 'map').rglob('*.xso')):
@@ -275,9 +313,11 @@ def main():
             if not e or not j:
                 stats['one-language rows'] += 1
             slot, en_name, jp_name = (e or j)[0], e and e[1], j and j[1]
+            icon = ''
             if slot == NARRATION_SLOT and not (en_name or jp_name):
                 eng = jpn = ''
             else:
+                icon = portrait(slot, (j or e)[3])
                 eng = en_name.strip() if en_name else cast_name(slot, 'en')
                 jpn = jp_name.strip() if jp_name else cast_name(slot, 'ja')
                 if not eng or not jpn:
@@ -285,7 +325,7 @@ def main():
             row += 1
             file_rows.append((GAME_ID, fname, 1, row, eng, render(en_lines, False),
                               render(en_lines, True), jpn, render(jp_lines, False),
-                              render(jp_lines, True), '', ''))
+                              render(jp_lines, True), '', icon))
         # Unused copies of scripts (map s_4611, the hidden map) were never translated.
         if untranslated * 2 > row:
             stats['untranslated scripts skipped'] += 1
@@ -303,6 +343,7 @@ def main():
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
+        stats['portraits'] += bool(r[11])
         stats['leftover markup'] += bool(re.search(r'[<>]|\\[nx]', r[5] + r[8]))
         out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
     Path('ys6.sql').write_text(''.join(out), encoding='utf-8')
@@ -327,6 +368,8 @@ def main():
           f'{stats["leftover markup"]}; bug lines dropped: {stats["bug lines"]}; '
           f'untranslated English rows: {stats["untranslated English"]}; untranslated scripts '
           f'skipped: {stats["untranslated scripts skipped"]}', file=err)
+    print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
+          f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
 

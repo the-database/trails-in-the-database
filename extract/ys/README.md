@@ -102,6 +102,20 @@ block's lines don't match in number, its lines go in as rows in one
 language (about 170 rows). Place names are the developers' map names from
 `map/scenelist.sl`, translated ("Town Road", "Quarry 1-2").
 
+Portraits work as in Origin: each line names a face of its speaker, an image
+in `ani/f_<cast>.aia`, here in the Japanese archive `data_us.ni`.
+`ys-portraits.py` reads them from the archive (`YSF_DIR`, default the Steam
+folder); run it before the extractor, in the same folder, and copy `itp/3/`
+to the site root:
+
+```
+python ys-portraits.py felghana   # -> itp/3/f_<cast>_<face>.webp (78 files)
+python 3-felghana-extractscripts-database.py
+```
+
+About nine rows in ten have one. Narration, lines with no face (face -1) and
+the bosses of the added stages, which have no portrait, have none.
+
 ## Ys: Memories of Celceta (game 4)
 
 `4-celceta-extractscripts-database.py` also reads the Steam install directly
@@ -159,6 +173,19 @@ It is the Felghana extractor with Ys VI's differences (cast table entry size,
 the player-name codes in both languages, unused untranslated script copies
 skipped); the docstring lists them. Only `map/` and `misc/` are read.
 Places are the map names.
+
+Portraits are as in Felghana, from `ani/f<cast>.aia` (no underscore) in
+`data.ni` (`YS6_DIR`, default the Steam folder). Ernst, Gash and the Romun
+soldiers speak as other cast entries than their portraits' (the extractor's
+`FACE_FILES`). Run `ys-portraits.py` first and copy `itp/6/` to the site root:
+
+```
+python ys-portraits.py ys6   # -> itp/6/f_<cast>_<face>.webp (79 files)
+python 6-ys6-extractscripts-database.py
+```
+
+About nine rows in ten have one. Narration, lines with no face and
+swimsuit Olha (no portrait of her own) have none.
 
 ## Ys SEVEN (game 7)
 
