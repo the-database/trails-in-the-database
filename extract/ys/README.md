@@ -19,11 +19,38 @@ It prints coverage to stderr: rows, strings with no translation, and speakers
 it could not name. Lines spoken by `LEADER` (the character the player
 controls) stay unnamed unless voiced.
 
+## Ys X: Proud Nordics (game 10)
+
+Ys X runs on the Kuro engine, like Trails through Daybreak, so its scripts
+are compiled `.dat` files inside `.p3a` archives. Stage them first
+(`p3a-extract.py` needs the `zstandard` package; `G` is the Steam install):
+
+```
+python p3a-extract.py "$G/script.p3a" ~/Documents/programming/Ingert/data/ysx script/ script_eng/
+python p3a-extract.py "$G/script.p3a" ~/Documents/programming/KuroTools/ysx_extract table/ table_eng/
+python p3a-extract.py "$G/misc.p3a" ~/Documents/programming/KuroTools/ysx_extract maya_scene/ maya_scene_eng/
+cd ~/Documents/programming/Ingert && ./target/release/ingert.exe data/ysx   # -> data/ysx.ing
+```
+
+Ingert decompiles every Ys X script; the only warnings are in `debug.dat`.
+Then:
+
+```
+python 10-ysx-extractscripts-database.py   # -> ysx.sql, ysx-places.sql, ysx-game.sql
+```
+
+Its docstring describes what it reads. Besides the scripts it takes the
+field banter (`t_active_voice`, as the file `active_voice`) and the subtitles
+of the pre-built cutscenes (`maya_scene`), which go in where the script plays
+them. About 1% of rows have no speaker name: the NPC you are talking to
+(`268435454` in `TK_*` functions, `1048577` for shopkeepers) is named by the
+map's scene data, which isn't read yet.
+
 ## Creating the database
 
 The schema is `schema.sql` in the Go repo (`trails-in-the-database-go`).
 `is_debug_fname()` is defined per database; Ys has no debug files (the
-extractor skips the `tes*` dev scripts), so it returns false.
+extractors skip the developers' test scripts), so it returns false.
 
 ```
 createdb -T template0 -E UTF8 ys
@@ -32,8 +59,9 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
   LANGUAGE sql IMMUTABLE PARALLEL SAFE AS \$\$ SELECT false \$\$"
 ```
 
-Then load each game (game row first: `script` and `file` reference it) and
-refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
+Then load each game (game row first: `script` and `file` reference it; Ys X
+is the same with `ysx*.sql`) and refresh the materialized views,
+`game_chr_mv` before `chr_detail_mv`:
 
 ```
 psql -d ys -1 -v ON_ERROR_STOP=1 -f ys8-game.sql

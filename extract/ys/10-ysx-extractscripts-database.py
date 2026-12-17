@@ -1,0 +1,503 @@
+"""Extract Ys X: Proud Nordics (game 10) dialogue into ysx.sql.
+
+Ys X runs on Falcom's Kuro engine, the same as Trails through Daybreak and
+beyond the Horizon, so this follows 13-horizon-extractscripts-database.py.
+Inputs, staged by the steps in README.md:
+
+  - Scripts decompiled by Ingert (`YSX_ING`, default
+    ~/Documents/programming/Ingert/data/ysx.ing), with `script/` (Japanese)
+    and `script_eng/` (English), each holding `scena/` and `ani/`.
+  - The game's tables unpacked from script.p3a (`YSX_TBL`, default
+    ~/Documents/programming/KuroTools/ysx_extract), `table/` and
+    `table_eng/`. They are read directly: KuroTools has no Ys X layout for
+    the ones used here.
+  - Pre-built cutscenes unpacked from misc.p3a into the same folder,
+    `maya_scene/` and `maya_scene_eng/`: JSON with subtitle tracks. A script
+    plays one with `event_pre_edited_maya_scene_load("ev_..")`, and its
+    lines go in at that point. Their speakers are code names
+    (MAYA_SPEAKERS).
+
+Dialogue is `system[5,11](chrId, args...)`: strings are lines or pure
+markup (`<#E_0#M_0#B_0>`), int 10 separates lines, and 11 is followed by a
+voice id. chrId 65535 is narration. `chr_set_display_name(chrId, "name")`
+renames a character, often in a setup function rather than the scene that
+talks, so a scene without its own name for an id falls back to the name the
+file gives it. 268435454 is a free slot that only ever speaks under such a
+name. 1048577 means whoever the player is talking to (mostly shopkeepers);
+it has no fixed name.
+
+`system[5,4]` message boxes (rewards, unlock notices, debug text) are not
+dialogue and are left out, as in the Trails extractors. So is the in-script
+copy of field banter (`system[5,22]`); the active voice table has all of it
+and goes in as one more file, `active_voice`.
+
+Places come from t_map_info: its area and sea sections name each map script.
+Writes ysx.sql, ysx-places.sql and ysx-game.sql to the current directory.
+"""
+
+import ast
+import collections
+import json
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+
+GAME_ID = 10
+GAME_ROW = ('Ys X: Proud Nordics', 'Ys X -Proud Nordics-', 'イースX -プラウド・ノルディクス-')
+
+HOME = Path.home() / 'Documents' / 'programming'
+ING_ROOT = Path(os.environ.get('YSX_ING', HOME / 'Ingert' / 'data' / 'ysx.ing'))
+TBL_ROOT = Path(os.environ.get('YSX_TBL', HOME / 'KuroTools' / 'ysx_extract'))
+JP_ROOT, EN_ROOT = ING_ROOT / 'script', ING_ROOT / 'script_eng'
+JP_TBL, EN_TBL = TBL_ROOT / 'table', TBL_ROOT / 'table_eng'
+JP_MAYA, EN_MAYA = TBL_ROOT / 'maya_scene', TBL_ROOT / 'maya_scene_eng'
+
+DIALOGUE_SUBDIRS = ('scena', 'ani')
+# Developer scripts: test maps, the Maya scene editor samples, debug menus.
+SKIP_FILE_RE = re.compile(r'^(test|sample|debug)')
+ACTIVE_VOICE_FNAME = 'active_voice'
+
+NARRATION_ID = 65535
+NAME_SLOT_ID = 268435454
+INTERLOCUTOR_ID = 1048577
+
+# Cutscene speaker code names -> t_name ids. ELDER is the old man the
+# surrounding script calls 150; ROLLO_2 is young Rollo; RILA is Lila.
+MAYA_SPEAKERS = {
+    'ADOL': 1, 'KARGIA': 2, 'ROLLO': 152, 'ROLLO_2': 152, 'RILA': 151,
+    'RILA_2': 151, 'ELDER': 150, 'GRENN': 201, 'ROSALIND': 202, 'CRUZ': 203,
+    'MIRABEL': 205, 'GRIMSON': 250, 'PHYLLEIA': 251, 'GUNNAR': 252,
+}
+
+ANGLE_TAG_RE = re.compile(r'<[^>]*>')
+WHITESPACE_RE = re.compile(r'[ \t]+')
+# Furigana `<R>base</Rreading>`, confined to one string argument: `<R>` is
+# also a plain formatting code, sometimes left unclosed (see the Horizon
+# extractor).
+RUBY_RE = re.compile(r'<R>([^"<>]*)</R([^"<>]*)>')
+RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '\x01', '\x02', '\x03'
+RUBY_MARK_RE = re.compile(r'\x01([^\x01-\x03]*)\x02([^\x01-\x03]*)\x03')
+LABEL_RE = re.compile(r'\d+@')
+FN_HEADER_RE = re.compile(r'(?m)^fn\s+(\w+)\s*\(')
+DIALOGUE_CALL_RE = re.compile(r'\bsystem\s*\[\s*5\s*,\s*11\s*\]\s*\(')
+DISPLAY_NAME_CALL_RE = re.compile(r'\bchr_set_display_name\s*\(')
+MAYA_LOAD_RE = re.compile(r'\bevent_pre_edited_maya_scene_load\s*\(\s*"(\w+)"')
+# `var var1 = 2;` or `var1 = 2;`: cutscenes keep the speaker in a variable.
+VAR_ASSIGN_RE = re.compile(r'(?<![\w.])(?:var\s+)?(var\d+)\s*=\s*(\d+)\s*;')
+
+
+# --- Tables -----------------------------------------------------------------
+
+def tbl_sections(data):
+    """{section name: (start, row length, row count)} of a #TBL file."""
+    if data[:4] != b'#TBL':
+        raise ValueError('not a #TBL file')
+    n, = struct.unpack_from('<I', data, 4)
+    out = {}
+    for i in range(n):
+        h = 8 + i * 80
+        name = data[h:h + 64].split(b'\0')[0].decode()
+        _crc, start, length, count = struct.unpack_from('<4I', data, h + 64)
+        out[name] = (start, length, count)
+    return out
+
+
+def tbl_rows(path, section):
+    data = path.read_bytes()
+    start, length, count = tbl_sections(data)[section]
+    return data, [data[start + i * length:start + (i + 1) * length] for i in range(count)]
+
+
+def tbl_str(data, row, offset):
+    o, = struct.unpack_from('<Q', row, offset)
+    return data[o:data.index(b'\0', o)].decode('utf-8') if o else ''
+
+
+def load_names(tbl_dir):
+    """chrId -> name from t_name. The first row per id is the character;
+    later rows are outfit variants."""
+    data, rows = tbl_rows(tbl_dir / 't_name.tbl', 'SNameTable')
+    out = {}
+    for r in rows:
+        cid, = struct.unpack_from('<I', r)
+        out.setdefault(cid, tbl_str(data, r, 8))
+    return out
+
+
+def load_map_names(tbl_dir):
+    """map script -> [place names], from the area and sea sections."""
+    path = tbl_dir / 't_map_info.tbl'
+    out = collections.defaultdict(list)
+    for section in ('MapAreaTable', 'MapSeaTable'):
+        data, rows = tbl_rows(path, section)
+        for r in rows:
+            stem, name = tbl_str(data, r, 8), tbl_str(data, r, 24)
+            if stem and name and name not in out[stem]:
+                out[stem].append(name)
+    return out
+
+
+def load_active_voice(tbl_dir):
+    """Active voice rows in table order: (group, chrId, voice id, text).
+    A 72-byte row: u32 group, chrId, voice id, unknown; two (offset, count)
+    arrays of trigger conditions at 16 and 32; the text's offset at 64.
+    chrId 0x100000 is an unnamed townsperson."""
+    data, rows = tbl_rows(tbl_dir / 't_active_voice.tbl', 'ActiveVoiceTable')
+    out = []
+    for r in rows:
+        group, cid, voice = struct.unpack_from('<3I', r)
+        out.append((group, cid, voice or None, tbl_str(data, r, 64)))
+    return out
+
+
+def load_maya(maya_dir, stem, unknown):
+    """Subtitle lines of a pre-built cutscene, as (chrId, lines, voice)."""
+    path = maya_dir / f'{stem}.maya_scene'
+    if not path.exists():
+        return []
+    out = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get('SUBTITLE'):
+                lines = [clean_line(v) for sub in o['SUBTITLE'] for v in sub.values()]
+                lines = [line for line in lines if line]
+                code = o.get('CHR_NAME') or ''
+                if code and code not in MAYA_SPEAKERS:
+                    unknown[code] += 1
+                if lines:
+                    out.append((MAYA_SPEAKERS.get(code), lines, o.get('DIALOGUE_ID')))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(json.loads(path.read_text(encoding='utf-8')))
+    return out
+
+
+# --- Scripts ----------------------------------------------------------------
+
+def _find_balanced(s, open_paren_idx):
+    """Index after the ')' matching the '(' at open_paren_idx, skipping
+    string literals; -1 if unmatched."""
+    depth = 0
+    in_str = None
+    escape = False
+    for i in range(open_paren_idx, len(s)):
+        c = s[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif c == '\\':
+                escape = True
+            elif c == in_str:
+                in_str = None
+        elif c in '"\'':
+            in_str = c
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _const(node):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))):
+        return -node.operand.value
+    return None
+
+
+def _call_args(text):
+    try:
+        tree = ast.parse(text, mode='eval')
+    except SyntaxError:
+        return None
+    return tree.body.args if isinstance(tree.body, ast.Call) else None
+
+
+def _mark_ruby(text):
+    def park(m):
+        base, reading = m.group(1).strip(), m.group(2).strip()
+        if not reading or not base:
+            return m.group(1)
+        return RUBY_OPEN + base + RUBY_SEP + reading + RUBY_CLOSE
+    return RUBY_RE.sub(park, text)
+
+
+def clean_line(s):
+    return ANGLE_TAG_RE.sub('', _mark_ruby(s)).strip()
+
+
+def _decode_dialogue(args):
+    """(chrId or None, [lines], voice id or None) of a system[5,11] call."""
+    if not args:
+        return None
+    chr_id = _const(args[0])
+    if not isinstance(chr_id, int):
+        # A variable: its name, for parse_script to look up.
+        chr_id = args[0].id if isinstance(args[0], ast.Name) else None
+    lines, voice = [], None
+    i = 1
+    while i < len(args):
+        v = _const(args[i])
+        if isinstance(v, str):
+            line = clean_line(v)
+            if line:
+                lines.append(line)
+        elif v == 11 and i + 1 < len(args) and isinstance(_const(args[i + 1]), int):
+            voice = _const(args[i + 1])
+            i += 1
+        i += 1
+    return (chr_id, lines, voice) if lines else None
+
+
+def parse_script(path, maya_dir, unknown_maya):
+    """Dialogue of one .ing file as (scene, chrId, lines, voice, name):
+    scene is the top-level function's index, name the display name in force
+    ('' for none). Names latch per scene; ids the scene doesn't name take the
+    file's own name for them, if the file gives exactly one. A speaker held
+    in a variable takes the number last assigned to it in the scene. A
+    pre-built cutscene contributes its subtitles where the script loads it."""
+    src = LABEL_RE.sub('', path.read_text(encoding='utf-8'))
+    events: list = [(m.start(), 'fn', None) for m in FN_HEADER_RE.finditer(src)]
+    events += [(m.start(), 'assign', (m.group(1), int(m.group(2))))
+               for m in VAR_ASSIGN_RE.finditer(src)]
+    events += [(m.start(), 'maya', m.group(1)) for m in MAYA_LOAD_RE.finditer(src)]
+    for kind, regex in (('dialogue', DIALOGUE_CALL_RE), ('set_name', DISPLAY_NAME_CALL_RE)):
+        for m in regex.finditer(src):
+            end = _find_balanced(src, m.end() - 1)
+            if end != -1:
+                events.append((m.start(), kind, src[m.start():end]))
+    events.sort(key=lambda e: e[0])
+
+    file_names = collections.defaultdict(set)
+    out = []
+    scene, latched, variables = -1, {}, {}
+    for _pos, kind, payload in events:
+        if kind == 'fn':
+            scene += 1
+            latched, variables = {}, {}
+            continue
+        if kind == 'assign':
+            variables[payload[0]] = payload[1]
+            continue
+        if kind == 'maya':
+            if scene >= 0:
+                for cid, lines, voice in load_maya(maya_dir, payload, unknown_maya):
+                    out.append([scene, cid, lines, voice, ''])
+            continue
+        args = _call_args(payload) if scene >= 0 else None
+        if args is None:
+            continue
+        if kind == 'set_name':
+            if len(args) >= 2:
+                cid, name = _const(args[0]), _const(args[1])
+                if isinstance(cid, int) and isinstance(name, str):
+                    if name:
+                        latched[cid] = name
+                        file_names[cid].add(name)
+                    else:
+                        # '' restores the real name.
+                        latched[cid] = ''
+            continue
+        decoded = _decode_dialogue(args)
+        if decoded:
+            cid, lines, voice = decoded
+            if isinstance(cid, str):
+                cid = variables.get(cid)
+            out.append([scene, cid, lines, voice, latched.get(cid)])
+    for d in out:
+        if d[4] is None:
+            names = file_names.get(d[1], ())
+            d[4] = next(iter(names)) if len(names) == 1 else ''
+    return [tuple(d) for d in out]
+
+
+def collect_files(root):
+    out = {}
+    for sub in DIALOGUE_SUBDIRS:
+        for p in sorted((root / sub).glob('*.ing')):
+            if not SKIP_FILE_RE.match(p.stem):
+                out.setdefault(p.stem, p)
+    return out
+
+
+def _lcs_pairs(a, b):
+    """Align two dialogue lists on (scene, chrId)."""
+    n, m = len(a), len(b)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n):
+        for j in range(m):
+            if a[i][:2] == b[j][:2]:
+                dp[i + 1][j + 1] = dp[i][j] + 1
+            else:
+                dp[i + 1][j + 1] = max(dp[i + 1][j], dp[i][j + 1])
+    out = []
+    i, j = n, m
+    while i > 0 and j > 0:
+        if a[i - 1][:2] == b[j - 1][:2]:
+            out.append((a[i - 1], b[j - 1]))
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            out.append((a[i - 1], None))
+            i -= 1
+        else:
+            out.append((None, b[j - 1]))
+            j -= 1
+    out.extend((a[k], None) for k in range(i - 1, -1, -1))
+    out.extend((None, b[k]) for k in range(j - 1, -1, -1))
+    out.reverse()
+    return out
+
+
+def align(en_d, jp_d):
+    en_by, jp_by = collections.defaultdict(list), collections.defaultdict(list)
+    for d in en_d:
+        en_by[d[0]].append(d)
+    for d in jp_d:
+        jp_by[d[0]].append(d)
+    out = []
+    for scene in sorted(set(en_by) | set(jp_by)):
+        out.extend(_lcs_pairs(en_by[scene], jp_by[scene]))
+    return out
+
+
+# --- Output -----------------------------------------------------------------
+
+def render(lines, html):
+    text = ('<br/>' if html else ' ').join(lines)
+    if not html:
+        text = WHITESPACE_RE.sub(' ', text)
+    if html:
+        text = RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', text)
+    else:
+        text = RUBY_MARK_RE.sub(r'\1', text)
+    for ch in (RUBY_OPEN, RUBY_SEP, RUBY_CLOSE):
+        text = text.replace(ch, '')
+    return text.strip()
+
+
+def sql(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def main():
+    en_files, jp_files = collect_files(EN_ROOT), collect_files(JP_ROOT)
+    en_names, jp_names = load_names(EN_TBL), load_names(JP_TBL)
+    stats = collections.Counter()
+    unknown = collections.Counter()
+    unknown_maya = collections.Counter()
+
+    def speaker(cid, override, names):
+        if override:
+            return override.strip()
+        if cid in (NARRATION_ID, NAME_SLOT_ID, INTERLOCUTOR_ID) or cid is None:
+            return ''
+        return names.get(cid, '').strip()
+
+    rows = []
+    for stem in sorted(set(en_files) | set(jp_files)):
+        en_d = parse_script(en_files[stem], EN_MAYA, unknown_maya) if stem in en_files else []
+        jp_d = parse_script(jp_files[stem], JP_MAYA, collections.Counter()) if stem in jp_files else []
+        pairs = align(en_d, jp_d)
+        unpaired = sum(1 for e, j in pairs if e is None or j is None)
+        if unpaired:
+            print(f'WARN {stem}: {unpaired} unpaired rows (EN={len(en_d)} JP={len(jp_d)})',
+                  file=sys.stderr)
+            stats['unpaired'] += unpaired
+        row = 0
+        for e, j in pairs:
+            scene = (j or e)[0]
+            cid = (j or e)[1]
+            en_lines = e[2] if e else []
+            jp_lines = j[2] if j else []
+            eng = speaker(cid, e[4] if e else '', en_names)
+            jpn = speaker(cid, j[4] if j else '', jp_names)
+            if not eng and not jpn and cid != NARRATION_ID:
+                unknown[cid] += 1
+            # Cutscene lines carry a voice name (VO_..) instead of a number.
+            stats['maya'] += isinstance((j or e)[3], str)
+            row += 1
+            rows.append((GAME_ID, stem, scene, row, eng, render(en_lines, False),
+                         render(en_lines, True), jpn, render(jp_lines, False),
+                         render(jp_lines, True), '', ''))
+        stats['files'] += bool(row)
+
+    # Field banter. Exchanges repeat lines for different triggers; each line
+    # (speaker, voice, text) goes in once, under the first exchange that plays
+    # it. Each exchange is a scene.
+    en_av, jp_av = load_active_voice(EN_TBL), load_active_voice(JP_TBL)
+    assert [r[:3] for r in en_av] == [r[:3] for r in jp_av], 'EN/JP active voice tables differ'
+    groups, seen = {}, set()
+    for e, j in zip(en_av, jp_av):
+        group, cid, voice, text = e
+        key = (cid, voice, text)
+        if key in seen or not (text.strip() or j[3].strip()):
+            continue
+        seen.add(key)
+        groups.setdefault(group, []).append((e, j))
+    row = 0
+    for scene, exchange in enumerate(groups.values(), start=1):
+        for (_, cid, _, en_text), (_, _, _, jp_text) in exchange:
+            en_lines = [clean_line(s) for s in en_text.split('\n')]
+            jp_lines = [clean_line(s) for s in jp_text.split('\n')]
+            eng, jpn = speaker(cid, '', en_names), speaker(cid, '', jp_names)
+            if not eng and not jpn:
+                unknown[('active voice', cid)] += 1
+            row += 1
+            rows.append((GAME_ID, ACTIVE_VOICE_FNAME, scene, row, eng,
+                         render(en_lines, False), render(en_lines, True), jpn,
+                         render(jp_lines, False), render(jp_lines, True), '', ''))
+    stats['active voice rows'] = row
+
+    cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+    out = [f'delete from script where game_id = {GAME_ID};\n']
+    for r in rows:
+        stats['no English'] += not r[5]
+        stats['no Japanese'] += not r[8]
+        out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
+    Path('ysx.sql').write_text(''.join(out), encoding='utf-8')
+
+    # Places, for each file with dialogue.
+    en_maps, jp_maps = load_map_names(EN_TBL), load_map_names(JP_TBL)
+    places = [f'delete from file where game_id = {GAME_ID};\n']
+    for stem in sorted({r[1] for r in rows}):
+        for en, jp in zip(en_maps.get(stem, []), jp_maps.get(stem, [])):
+            places.append('insert into file (game_id, fname, place_name_eng, place_name_jpn) values\n'
+                          f'({sql(GAME_ID)},{sql(stem)},{sql(en)},{sql(jp)});\n')
+    Path('ysx-places.sql').write_text(''.join(places), encoding='utf-8')
+
+    Path('ysx-game.sql').write_text(
+        'insert into game (id, title_eng, title_jpn_roman, title_jpn) values\n'
+        f'({sql(GAME_ID)},{",".join(sql(v) for v in GAME_ROW)})\n'
+        'on conflict (id) do update set\n'
+        '  title_eng = excluded.title_eng,\n'
+        '  title_jpn_roman = excluded.title_jpn_roman,\n'
+        '  title_jpn = excluded.title_jpn;\n', encoding='utf-8')
+
+    err = sys.stderr
+    print(f'{len(rows)} rows in {stats["files"]} script files + active voice '
+          f'({stats["active voice rows"]} rows); {len(places) - 1} place rows', file=err)
+    print(f'rows with no English: {stats["no English"]}; with no Japanese: '
+          f'{stats["no Japanese"]}; unpaired: {stats["unpaired"]}', file=err)
+    print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
+          file=err)
+    print(f'cutscene lines: {stats["maya"]}; unmapped cutscene speakers: {dict(unknown_maya)}',
+          file=err)
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+    main()
