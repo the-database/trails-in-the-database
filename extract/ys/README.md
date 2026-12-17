@@ -47,8 +47,10 @@ psql -d ys -c "REFRESH MATERIALIZED VIEW file_detail_mv;
 
 ## Running the site locally
 
-Run the Go API against the database on port 8088, which the Ys frontend's dev
-server proxies `/api` to (`src/sites/ys/meta.js`):
+The Ys frontend's dev server proxies `/api` to the live site, yslog.app. To
+try a local database, run the Go API against it on port 8088 and point
+`origin` in `src/sites/ys/meta.js` at `http://localhost:8088` (don't commit
+that):
 
 ```
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/ys LISTEN_ADDR=:8088 ./trails-api-go
