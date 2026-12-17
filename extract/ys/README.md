@@ -99,6 +99,24 @@ Celceta is a retelling of Ys IV, hence id 4.
 python 4-celceta-extractscripts-database.py   # -> celceta.sql, celceta-places.sql, celceta-game.sql
 ```
 
+## Ys V: Lost Kefin, Kingdom of Sand (game 5)
+
+The Japanese is the Super Famicom cartridge; the English is the Aeon Genesis
+fan translation (v1.00), which the extractor applies in memory. Point it at
+the headerless Japanese dump (CRC32 `5E08C48C`) and at Aeon Genesis's
+`ys5.ips`, or the `ys5.zip` it comes in:
+
+```
+YS5_ROM=path/to/ys5.sfc YS5_PATCH=path/to/ys5.zip python 5-ys5-extractscripts-database.py   # -> ys5.sql, ys5-places.sql, ys5-game.sql
+```
+
+It reads nothing else. The docstring describes the ROM: compressed map and
+event modules, the 16-bit Japanese text and its font table, and the English
+patch's one-byte text, paired through the pointers in each module's code. A
+file is a module (`m0305`: bank 3, block 5). Only a few modules show a place
+caption, so most files have no place name; rows without a speaker are
+narration, signs, choices and nameless townsfolk.
+
 ## Ys VI: The Ark of Napishtim (game 6)
 
 Ys VI unpacks like Origin (`data.ni` is Japanese, `data_us.ni` English):
@@ -201,7 +219,8 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 
 Then load each game (game row first: `script` and `file` reference it; the
 other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
-`felghana*.sql`, `ys1*.sql`, `ys2*.sql`, `ys6*.sql`, `ys7*.sql` and `ys9*.sql`)
+`felghana*.sql`, `ys1*.sql`, `ys2*.sql`, `ys5*.sql`, `ys6*.sql`, `ys7*.sql` and
+`ys9*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
