@@ -4,6 +4,25 @@ Extractors for the Ys site, a sibling of Trails in the Database on the same
 API and frontend code. The Ys database has the same schema as `trails`, so
 the output loads the same way; only the data differs.
 
+## Ys Origin (game 99)
+
+Origin has no number, so it takes 99 (100 and up mean remakes in the
+database). Its data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
+[nani.py](https://gist.github.com/Kyuuhachi/42b6acd38a99f7cc8d924286617a9c02)
+unpacks (`-X utf8` keeps its console output from failing on Windows; it is
+slow without numpy). `R` is the install's `release` folder:
+
+```
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/yso/data "$R/data.ni"
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/yso/data_us "$R/data_us.ni"
+python 99-origin-extractscripts-database.py   # -> origin.sql, origin-places.sql, origin-game.sql
+```
+
+The extractor only reads `map/**/*.xso` and `misc/`. Its docstring describes
+the compiled script format, which Felghana and Ys VI share. About 1% of rows
+have no speaker: the protagonist's lines in a branch for "anyone but
+Yunica". There are no place names (they exist only in the English program).
+
 ## Ys: Memories of Celceta (game 4)
 
 `4-celceta-extractscripts-database.py` also reads the Steam install directly
@@ -72,8 +91,8 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 ```
 
 Then load each game (game row first: `script` and `file` reference it; the
-other games are the same with `ysx*.sql` and `celceta*.sql`) and refresh
-the materialized views, `game_chr_mv` before `chr_detail_mv`:
+other games are the same with `ysx*.sql`, `celceta*.sql` and `origin*.sql`)
+and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
 psql -d ys -1 -v ON_ERROR_STOP=1 -f ys8-game.sql
