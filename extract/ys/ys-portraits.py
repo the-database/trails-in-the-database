@@ -2,7 +2,7 @@
 column (`script.pc_icon_html`).
 
     python ys-portraits.py ys1        # -> itp/1/{cp,ch}_{ev_<n>,shop_<n>}.webp
-    python ys-portraits.py ys2        # -> itp/2/{cp,ch}_shop_<n>.webp
+    python ys-portraits.py ys2        # -> itp/2/{cp,ch}_{shop,event}_<n>.webp
     python ys-portraits.py celceta    # -> itp/4/f_<face>.webp
     python ys-portraits.py ys7        # -> itp/7/f_<face>.webp
     python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
@@ -111,11 +111,13 @@ pixels, top row first, with no palette of its own. The palettes are in
 block count, u32 colour count, then blocks, each a u32 count and that many
 RGBx colours. Block 0 is the 50 colours every picture shares (indexes 0-49);
 the shop scenes' own 206 colours (50-255) are blocks 132-139 for Complete and
-163-170 for Chronicles, one per scene in file order (YS2_SHOPS). The event
-pictures (`i_<n>.ski`, run-length frames) are not used: which palette block
-goes with each is not in the data files, and the blocks tried give
-washed-out, single-hue pictures, so their colours cannot be checked.
-YS2_COMPLETE and YS2_CHRONICLES give each face's square.
+163-170 for Chronicles, one per scene in file order (YS2_SHOPS).
+YS2_COMPLETE and YS2_CHRONICLES give each face's square. The rest are from
+the event pictures, Complete `i_<n>.ski` (320 high) and Chronicles
+`if_<n>n.ski` (592x320), run-length frames (ski_frame) in `init/color.pal`'s
+colours: the shared blocks around the picture's own 40 colours (208-247),
+whose block the game program picks (YS2_EVENTS); YS2_EVENT_SQUARES gives each
+face's square.
 
 Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
 `avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
@@ -260,6 +262,50 @@ YS2_CHRONICLES = {
     'shop_050': (105, 0, 170),
 }
 YS2_SETS = {'cp': ('', 132, YS2_COMPLETE), 'ch': ('n', 163, YS2_CHRONICLES)}
+
+# Ys II event pictures: face -> (picture, frame, Complete block, Chronicles
+# block). The blocks are the game program's: ys2plus.exe picks an event
+# frame's palette block from a table of (picture, frame, block) entries, one
+# for Complete and one for Chronicles (at 0x507308 and 0x507668 in the Steam
+# release), indexed by the number script opcode 0x6A shows. Feena and Reah
+# are their frames from the Goddesses' scene, where both are lit blue (Reah's
+# hair is silver in the ending, whose colours are toned for its light).
+YS2_EVENTS = {
+    'event_tarf': ('040', 0, 116, 147),
+    'event_gorto': ('050', 0, 118, 149),
+    'event_keith': ('070', 0, 123, 154),
+    'event_maria': ('060', 0, 120, 151),
+    'event_goban': ('080', 0, 125, 156),
+    'event_luta': ('090', 0, 127, 158),
+    'event_dalles': ('100', 0, 129, 160),
+    'event_feena': ('130', 3, 113, 144),
+    'event_reah': ('130', 6, 114, 145),
+}
+# set -> face -> square: left, top, edge.
+YS2_EVENT_SQUARES = {
+    'cp': {
+        'event_tarf': (0, 10, 152),
+        'event_gorto': (20, 0, 165),
+        'event_keith': (5, 0, 170),
+        'event_maria': (25, 5, 170),
+        'event_goban': (105, 0, 175),
+        'event_luta': (25, 0, 175),
+        'event_dalles': (85, 0, 175),
+        'event_feena': (15, 0, 170),
+        'event_reah': (55, 0, 175),
+    },
+    'ch': {
+        'event_tarf': (400, 20, 160),
+        'event_gorto': (370, 0, 160),
+        'event_keith': (355, 0, 165),
+        'event_maria': (20, 0, 165),
+        'event_goban': (60, 0, 165),
+        'event_luta': (390, 20, 165),
+        'event_dalles': (340, 0, 170),
+        'event_feena': (390, 0, 165),
+        'event_reah': (60, 0, 165),
+    },
+}
 
 ITP_RAW_MAGIC = 0x40108810
 ITP_1004 = 1004
@@ -598,6 +644,55 @@ def ys2_faces(game, _key):
             w, h = struct.unpack_from('<II', data, 0)
             rgba = b''.join(palette[i] for i in data[8:8 + w * h])
             yield f'{prefix}_{name}', crop(w, rgba, *square)
+    events = nni_files(ni, ('i_', 'if_'))
+    blocks = pal_blocks(nni_files(ni, 'init/color.pal')['init/color.pal'])
+    for prefix, squares in YS2_EVENT_SQUARES.items():
+        for name, square in squares.items():
+            picture, frame, cp_block, ch_block = YS2_EVENTS[name]
+            if prefix == 'cp':
+                file, block = f'i_{picture}.ski', cp_block
+            else:
+                file, block = f'if_{picture}n.ski', ch_block
+            w, _h, pixels = ski_frame(events[file], frame)
+            palette = ys2_event_palette(blocks, block)
+            rgba = b''.join(b'\0\0\0\0' if i is None else palette[i] for i in pixels)
+            yield f'{prefix}_{name}', crop(w, rgba, *square)
+
+
+def ski_frame(data, frame):
+    """(w, h, indexes) of a frame of a Ys II .ski file; None is transparent.
+    A u16 frame count and u32 frame offsets (from the end of the offsets);
+    a frame is a 16-byte header with u16 width and height at +4, then per row
+    a u32 offset into the row data and a u32 count of runs. A row's runs
+    alternate: a byte of transparent pixels, then a byte n and n pixels."""
+    count, = struct.unpack_from('<H', data, 0)
+    base = 2 + 4 * count
+    p = base + struct.unpack_from('<I', data, 2 + 4 * frame)[0]
+    w, h = struct.unpack_from('<HH', data, p + 4)
+    rows = p + 16 + 8 * h
+    pixels = []
+    for y in range(h):
+        q, runs = struct.unpack_from('<II', data, p + 16 + 8 * y)
+        q += rows
+        for k in range(runs):
+            n = data[q]
+            q += 1
+            if k % 2:
+                pixels.extend(data[q:q + n])
+                q += n
+            else:
+                pixels.extend([None] * n)
+    return w, h, pixels
+
+
+def ys2_event_palette(blocks, block):
+    """The 256 colours the game sets for an event picture: block 0 (0-49),
+    blocks 2 (50-55), 1 (56-151), the picture's own (208-247), 3 (248-255)
+    and 4 (254-255). 152-207 are the map's; the faces here do not use them."""
+    palette = [b'\0\0\0\xff'] * 256
+    for index, at in ((0, 0), (2, 50), (1, 56), (block, 208), (3, 248), (4, 254)):
+        palette[at:at + len(blocks[index])] = blocks[index]
+    return palette
 
 
 def falcom3(data, p):

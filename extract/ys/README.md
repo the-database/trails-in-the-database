@@ -114,19 +114,21 @@ speaker and go in "reactions" files.
 
 Portraits: as for Ys I, in both sets of art. Ys II's people are drawn in its
 shop scenes (Lilia at home, her mother Banoa, Guido, Jade, Nurse Sarina,
-Dr. Flair, Regg and Zalem); `ys-portraits.py ys2` crops them from the Steam
-install's `release/data_ys2.ni` (`YS2_DIR`, default the Steam "Ys II"
-folder), with the palettes in `init/colorf.pal`, and the extractor's `FACES`
-says whose face each is. The event pictures are left out: which palette goes
-with each is not in the data files. Run it before the extractor, in the same
-folder, and copy `itp/2/` to the site root:
+Dr. Flair, Regg and Zalem) and its event pictures (Tarf, Gorto, Keith,
+Maria, Goban, Luta Gemma, Dalles, Feena and Reah); `ys-portraits.py ys2`
+crops them from the Steam install's `release/data_ys2.ni` (`YS2_DIR`,
+default the Steam "Ys II" folder), with the palettes in `init/colorf.pal` and
+`init/color.pal` (an event picture's block is picked by the game program, so
+the script lists them), and the extractor's `FACES` says whose face each is.
+Run it before the extractor, in the same folder, and copy `itp/2/` to the
+site root:
 
 ```
-python ys-portraits.py ys2   # -> itp/2/{cp,ch}_shop_<n>.webp (16 files)
+python ys-portraits.py ys2   # -> itp/2/{cp,ch}_{shop,event}_<n>.webp (34 files)
 python 2-ys2-extractscripts-database.py
 ```
 
-About one row in seven has one.
+Over one row in five has one.
 
 ## Ys: The Oath in Felghana (game 3)
 

@@ -50,11 +50,13 @@ after its first record and that character ("0874_banoa"); its place name is
 the character's name.
 
 Portraits: as in Ys I, the game shows no faces in dialogue; the shop scenes
-draw the shopkeepers (and Lilia at home), in the two sets of art the player
-picks from: Complete (2001), in pc_icon_html, and Chronicles (2009), in
-evo_icon_html (the site's switch). FACES names who is who, by the speaker's
-English name (checked against the art, the notebook's sprites and what each
-sells); `ys-portraits.py ys2` crops the faces to `itp/2/cp_<face>.webp` and
+draw the shopkeepers (and Lilia at home) and the event pictures the people
+of the big scenes, in the two sets of art the player picks from: Complete
+(2001), in pc_icon_html, and Chronicles (2009), in evo_icon_html (the site's
+switch). FACES names who is who, by the speaker's English name (shops checked
+against the art, the notebook's sprites and what each sells; event pictures
+against who speaks while the script's opcode 0x6A shows them);
+`ys-portraits.py ys2` crops the faces to `itp/2/cp_<face>.webp` and
 `itp/2/ch_<face>.webp`. Run it first, in the same directory: the columns
 name only the images it wrote. Everyone else has no picture.
 
@@ -110,6 +112,15 @@ FACES = {
     'Flair Rall': 'shop_035',
     'Regg': 'shop_040',
     'Zalem': 'shop_050',
+    'Tarf': 'event_tarf',
+    'Gorto': 'event_gorto',
+    'Keith': 'event_keith',
+    'Maria': 'event_maria',
+    'Goban': 'event_goban',
+    'Luta Gemma': 'event_luta',
+    'Dalles': 'event_dalles',
+    'Feena': 'event_feena',
+    'Reah': 'event_reah',
 }
 WHITESPACE_RE = re.compile(r'\s+')
 
