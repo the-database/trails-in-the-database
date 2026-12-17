@@ -4,6 +4,18 @@ Extractors for the Ys site, a sibling of Trails in the Database on the same
 API and frontend code. The Ys database has the same schema as `trails`, so
 the output loads the same way; only the data differs.
 
+## Ys: Memories of Celceta (game 4)
+
+`4-celceta-extractscripts-database.py` also reads the Steam install directly
+(`YSC_DIR`, default the Steam folder). The scripts are compiled, but simply:
+the extractor decodes them itself, and its docstring describes the format.
+Speaker names come from each map's file, except the party's, which it lists.
+Celceta is a retelling of Ys IV, hence id 4.
+
+```
+python 4-celceta-extractscripts-database.py   # -> celceta.sql, celceta-places.sql, celceta-game.sql
+```
+
 ## Ys VIII: Lacrimosa of Dana (game 8)
 
 `8-ys8-extractscripts-database.py` reads the Steam install directly: Ys VIII
@@ -59,9 +71,9 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
   LANGUAGE sql IMMUTABLE PARALLEL SAFE AS \$\$ SELECT false \$\$"
 ```
 
-Then load each game (game row first: `script` and `file` reference it; Ys X
-is the same with `ysx*.sql`) and refresh the materialized views,
-`game_chr_mv` before `chr_detail_mv`:
+Then load each game (game row first: `script` and `file` reference it; the
+other games are the same with `ysx*.sql` and `celceta*.sql`) and refresh
+the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
 psql -d ys -1 -v ON_ERROR_STOP=1 -f ys8-game.sql
