@@ -229,6 +229,23 @@ It prints coverage to stderr: rows, strings with no translation, and speakers
 it could not name. Lines spoken by `LEADER` (the character the player
 controls) stay unnamed unless voiced.
 
+Portraits: the game shows no faces in dialogue, so they come from the
+character notebook's drawings (`visual/chara/dr_<name>.itp`, BC7 in ITP
+version 5), cropped to the face. `ys-portraits.py ys8` converts them
+(`YS8_DIR`, as for the extractor); run it before the extractor, in the same
+folder, and copy `itp/8/` to the site root:
+
+```
+python ys-portraits.py ys8   # -> itp/8/dr_<name>.webp (38 files, about 1 MB)
+python 8-ys8-extractscripts-database.py
+```
+
+A line takes the drawing whose notebook name (`text/{ja,en}/drchara.csv`)
+is its speaker's, so about four rows in five have one. Titles and aliases
+("Goddess Dana", "Guard Rastell", "???") and the townsfolk and Eternians
+with no notebook entry get none. Ura's drawing is the robed one: the
+unmasked one would give away who Ura is.
+
 ## Ys IX: Monstrum Nox (game 9)
 
 Reads the Steam install directly (`YS9_DIR`): Japanese from `script/` and

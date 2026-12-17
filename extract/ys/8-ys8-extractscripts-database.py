@@ -46,6 +46,17 @@ search columns hold the plain text on one line.
 Dialogue choices (MenuAdd) are left out, as in the Trails extractors. Dev
 test scripts (tes*, test*) are skipped.
 
+Portraits: the game shows none in dialogue, but its character notebook has a
+drawing of each main character. `text/{ja,en}/drchara.csv` gives each entry's
+name (tab name, and the title name without the age) and its drawing,
+`visual/chara/dr_<name>.itp`, which `ys-portraits.py ys8` crops to a face as
+`itp/8/dr_<name>.webp`. A line whose speaker's Japanese name, or else English
+name, is a notebook name (and names one drawing) gets its face. Other names
+get none, even where they are the same person by another name ("Goddess
+Dana", "Guard Rastell"). Run ys-portraits.py first, in the same directory;
+pc_icon_html names only the images it wrote, and it leaves out the drawing of
+Ura unmasked.
+
 Run from anywhere:  python 8-ys8-extractscripts-database.py
 Writes ys8.sql (scripts), ys8-places.sql and ys8-game.sql to the current
 directory, and prints coverage stats to stderr.
@@ -67,6 +78,10 @@ GAME_ROW = ('Ys VIII: Lacrimosa of Dana', 'Ys VIII -Lacrimosa of DANA-',
             'イースVIII -Lacrimosa of DANA-')
 
 SKIP_FILE_RE = re.compile(r'^(tes|test)')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp"/>'
+# A notebook title's age, "Laxia von Roswell (19)" / "（１９歳）".
+AGE_RE = re.compile(r'\s*[（(][^（()）]*[)）]\s*$')
 
 TOKEN_RE = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|[A-Za-z_][A-Za-z0-9_:]*'
@@ -467,6 +482,26 @@ def parse_file(stem, toks, tl, ctx):
         i += 1
 
 
+def load_faces():
+    """(Japanese name -> drawing, English name -> drawing) from the character
+    notebook, for drawings ys-portraits.py wrote; a name of more than one
+    drawing is left out."""
+    out = []
+    for lang in ('ja', 'en'):
+        by_name = collections.defaultdict(set)
+        for line in (GAME_DIR / 'text' / lang / 'drchara.csv').read_text(encoding='utf-8').splitlines():
+            f = line.split('\t')
+            if len(f) < 9 or not f[0].startswith('DRCHA_'):
+                continue
+            if not (PORTRAIT_DIR / f'{f[8]}.webp').exists():
+                continue
+            for name in (f[6].strip(), AGE_RE.sub('', f[7]).strip()):
+                if name:
+                    by_name[name].add(f[8])
+        out.append({n: d.pop() for n, d in by_name.items() if len(d) == 1})
+    return out
+
+
 def sql(s):
     return "'" + str(s).replace("'", "''") + "'"
 
@@ -493,6 +528,11 @@ def main():
                unresolved_this=collections.Counter(),
                unnamed_en=collections.Counter())
 
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys8 here first for portraits', file=sys.stderr)
+    jp_faces, en_faces = load_faces()
+    portraits = 0
+
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, '
             'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, '
             'op_name, pc_icon_html')
@@ -511,8 +551,11 @@ def main():
             no_en += not en_search
             no_jp += not jp_search
             row += 1
+            face = jp_faces.get(jp_chr) or en_faces.get(en_chr)
+            icon = PORTRAIT_HTML.format(game=GAME_ID, name=face) if face else ''
+            portraits += bool(face)
             vals = (GAME_ID, stem, max(scene, 0), row, en_chr, en_search, en_html,
-                    jp_chr, jp_search, jp_html, '', '')
+                    jp_chr, jp_search, jp_html, '', icon)
             out.append(f'insert into script ({cols}) values\n'
                        f'({",".join(sql(v) for v in vals)});\n')
         if row:
@@ -564,6 +607,7 @@ def main():
           f'{len(places) - 1} place rows', file=err)
     print(f'rows with no English: {no_en}; with no Japanese: {no_jp}; '
           f'strings with no translation: {total_misses}', file=err)
+    print(f'rows with a portrait: {portraits}', file=err)
     print(f'speakers found from the voice clip: {ctx["by_voice"]}; '
           f'voice ids mapped to a character: {len(ctx["voice_chr"])}', file=err)
     for label, c in (('unknown speaker ids', ctx['unknown_ids']),

@@ -6,6 +6,7 @@ column (`script.pc_icon_html`).
     python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
     python ys-portraits.py felghana   # -> itp/3/f_<cast>_<face>.webp
     python ys-portraits.py ys6        # -> itp/6/f_<cast>_<face>.webp
+    python ys-portraits.py ys8        # -> itp/8/dr_<name>.webp
     python ys-portraits.py ysx        # -> itp/10/f_<face>.webp
 
 In Celceta and Ys SEVEN a dialogue box with a portrait opens with a face code,
@@ -60,6 +61,20 @@ animation is one frame (k), with no empty ones. Felghana's faces are
 `ani/f<cast>.aia` (no underscore) in `release/data.ni` on a 256x128 canvas,
 each at (56,0)-(200,128); the crop is the 128x128 square centred across.
 Both are kept at that size, which frames the faces as Origin's are.
+
+Ys VIII (`YS8_DIR`) has no dialogue portraits; the faces are cropped from
+the character notebook's drawings, `visual/chara/dr_<name>.itp`, 512x1024
+(the figure in the left 380 pixels). They are ITP version 5: "ITP\xff",
+then chunks (4-byte tag, u32 size): IHDR (u32 header size, width, height,
+data size, u16 base format 3, u16 pixel format 10 = BC7, ...), IMIP (no
+mipmaps), IALP, IDAT and IEND. IDAT is a u32 8 and a u32 0, then a FALCOM3
+stream (see `falcom3`) of the BC7 blocks, 16 bytes each for 4x4 pixels,
+stored in tiles of 8x8 blocks, the tiles left to right, top to bottom, and
+the blocks in a tile in Morton (Z) order. They are put back in rows behind a
+DDS header (DX10, BC7) for ImageMagick. One crop fits the people (YS8_CROP);
+Little Paro, the parrot, has his own. dr_adol is the castaway village's
+notice board, not a face, and dr_urra2 is Ura unmasked, which would give
+away who Ura is; both are left out.
 
 Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
 `avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
@@ -118,6 +133,11 @@ GAMES = {
         'dir': Path(os.environ.get('YS6_DIR', STEAM / 'Ys VI')),
         'resize': False,
     },
+    'ys8': {
+        'id': 8,
+        'dir': Path(os.environ.get('YS8_DIR', STEAM / 'Ys VIII Lacrimosa of DANA')),
+        'resize': True,
+    },
     'ysx': {
         'id': 10,
         'dir': Path(os.environ.get('YSX_TBL', Path.home() / 'Documents' / 'programming' / 'KuroTools'
@@ -139,6 +159,13 @@ AIA_GAMES = {
     'felghana': ('data_us.ni', re.compile(r'^ani/f_(\d+)\.aia$'), (56, 56, 144), None),
     'ys6': ('data.ni', re.compile(r'^ani/f(\d+)\.aia$'), (64, 0, 128), None),
 }
+# Ys VIII: the square of a notebook drawing (left, top, edge), the drawings
+# that need another, and those left out.
+YS8_CROP = (28, 24, 352)
+YS8_CROPS = {'dr_paro': (40, 110, 300)}
+YS8_SKIP = {'dr_adol', 'dr_urra2'}
+ITP5_BC7 = 10
+ITP5_TILE = 8           # blocks per tile edge
 # Ys X: the square taken from an avfc band (left, top, edge), and the faces
 # left out.
 YSX_AVFC_CROP = (42, 40, 172)
@@ -385,6 +412,81 @@ def aia_faces(game, key):
             yield f'f_{m.group(1)}_{face:02d}', crop(cw, canvas, *crop_box)
 
 
+def falcom3(data, p):
+    """Decompress a FALCOM3 stream at p: u32 flags, block count, compressed
+    size, segment size, output size; then blocks of u32 size (counting the
+    next two fields), output size and type, 0 stored or 8 LZ: pairs of
+    (length, n) bytes, length 0 for n literal bytes, else that many bytes
+    copied from n + 1 back, then one literal byte."""
+    _flags, nblocks, _csize, _seg, usize = struct.unpack_from('<5I', data, p)
+    p += 20
+    out = bytearray()
+    for _ in range(nblocks):
+        bsize, ubsize, btype = struct.unpack_from('<3I', data, p)
+        src = data[p + 12:p + 8 + bsize]
+        p += 8 + bsize
+        if btype == 0:
+            out += src[:ubsize]
+            continue
+        if btype != 8:
+            raise ValueError(f'FALCOM3 block type {btype}')
+        i = 0
+        while i < len(src):
+            length, num = src[i], src[i + 1]
+            i += 2
+            if length == 0:
+                out += src[i:i + num]
+                i += num
+            else:
+                for _ in range(length):
+                    out.append(out[-num - 1])
+                out.append(src[i])
+                i += 1
+    if len(out) != usize:
+        raise ValueError('FALCOM3 size mismatch')
+    return bytes(out)
+
+
+def morton(x, y):
+    out = 0
+    for bit in range(8):
+        out |= ((x >> bit) & 1) << (2 * bit) | ((y >> bit) & 1) << (2 * bit + 1)
+    return out
+
+
+def itp5_dds(data):
+    """A BC7 ITP version 5 image as a DDS file."""
+    if data[:4] != b'ITP\xff':
+        raise ValueError('not an ITP version 5 image')
+    chunks, p = {}, 4
+    while p + 8 <= len(data):
+        tag, size = data[p:p + 4], struct.unpack_from('<I', data, p + 4)[0]
+        chunks[tag] = data[p + 8:p + 8 + size]
+        p += 8 + size
+    _hsize, w, h, _dsize, _base, fmt = struct.unpack_from('<4I2H', chunks[b'IHDR'])
+    if fmt != ITP5_BC7:
+        raise ValueError(f'ITP pixel format {fmt}')
+    raw = falcom3(chunks[b'IDAT'], 8)
+    bw, bh, t = w // 4, h // 4, ITP5_TILE
+    rows = bytearray()
+    for y in range(bh):
+        for x in range(bw):
+            i = ((y // t) * (bw // t) + x // t) * t * t + morton(x % t, y % t)
+            rows += raw[i * 16:i * 16 + 16]
+    # DDS header: caps, height, width, linear size, 1 mip; a DX10 pixel
+    # format; then DXGI_FORMAT_BC7_UNORM (98), a 2D texture, one of it.
+    header = struct.pack('<4s7I44x8I5I', b'DDS ', 124, 0x81007, h, w, len(rows), 0, 1,
+                         32, 0x4, struct.unpack('<I', b'DX10')[0], 0, 0, 0, 0, 0, 0x1000, 0, 0, 0, 0)
+    return header + struct.pack('<5I', 98, 3, 0, 1, 0) + bytes(rows)
+
+
+def ys8_faces(game, _key):
+    """(dr_<name>, (DDS bytes, crop)) of each notebook drawing."""
+    for src in sorted((game['dir'] / 'visual' / 'chara').glob('dr_*.itp')):
+        if src.stem not in YS8_SKIP:
+            yield src.stem, (itp5_dds(src.read_bytes()), YS8_CROPS.get(src.stem, YS8_CROP))
+
+
 def ysx_faces(game, _key):
     """(f_<face>, (image path, crop or None)) of each Ys X face: its tkfc
     image, else a square of its avfc one."""
@@ -398,7 +500,8 @@ def ysx_faces(game, _key):
 
 DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
 SOURCES = {'celceta': itp_faces, 'ys7': itp_faces,
-           'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ysx': ysx_faces}
+           'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ys8': ys8_faces,
+           'ysx': ysx_faces}
 
 
 def png(w, h, rgba):
@@ -432,9 +535,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for name, image in SOURCES[key](game, key):
             out = out_dir / f'{name}.webp'
-            if isinstance(image[0], Path):
-                # An image ImageMagick reads itself, and the square to take.
-                to_webp(image[0], out, game['resize'], image[1])
+            if isinstance(image[0], (Path, bytes)):
+                # An image ImageMagick reads itself (a DDS file's bytes or a
+                # path), and the square to take.
+                src = image[0]
+                if isinstance(src, bytes):
+                    src = Path(tmp) / f'{name}.dds'
+                    src.write_bytes(image[0])
+                to_webp(src, out, game['resize'], image[1])
             else:
                 w, h, rgba = image
                 tmp_png = Path(tmp) / f'{name}.png'
