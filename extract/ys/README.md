@@ -99,6 +99,21 @@ Celceta is a retelling of Ys IV, hence id 4.
 python 4-celceta-extractscripts-database.py   # -> celceta.sql, celceta-places.sql, celceta-game.sql
 ```
 
+## Ys VI: The Ark of Napishtim (game 6)
+
+Ys VI unpacks like Origin (`data.ni` is Japanese, `data_us.ni` English):
+
+```
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/ys6/data "$R/data.ni"
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/ys6/data_us "$R/data_us.ni"
+python 6-ys6-extractscripts-database.py   # -> ys6.sql, ys6-places.sql, ys6-game.sql
+```
+
+It is the Felghana extractor with Ys VI's differences (cast table entry size,
+the player-name codes in both languages, unused untranslated script copies
+skipped); the docstring lists them. Only `map/` and `misc/` are read.
+Places are the map names.
+
 ## Ys VIII: Lacrimosa of Dana (game 8)
 
 `8-ys8-extractscripts-database.py` reads the Steam install directly: Ys VIII
@@ -156,7 +171,7 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 
 Then load each game (game row first: `script` and `file` reference it; the
 other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
-`felghana*.sql`, `ys1*.sql` and `ys2*.sql`)
+`felghana*.sql`, `ys1*.sql`, `ys2*.sql` and `ys6*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
