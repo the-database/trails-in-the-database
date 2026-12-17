@@ -30,8 +30,8 @@ Text: `\\n` breaks lines, `<color:..>`, `<scale:..>` and `<roo>` (the Roo's
 font) are dropped. Japanese Roo speech is a letter cipher, `<ext:12>` = a
 .. `<ext:37>` = z, rendered as the letters. Roo speech (a `<roo>` message in
 English, one with `<ext:..>` letters in Japanese) is drawn in the Roo font,
-which the player can't read, so the site's HTML blurs it until clicked
-(ROO_HTML). Dialogue choices (Menu_Select),
+which the player can't read, so the site sets it in that font (made by
+ys-roo-font.py) and shows the letters when it is clicked (ROO_HTML). Dialogue choices (Menu_Select),
 item messages and the system notices of SKIP_FILE_RE's scripts are left out.
 Place names exist only in the English program, so there are none.
 
@@ -75,7 +75,7 @@ SKIP_FILE_RE = re.compile(r'^(grow|clear_event|save|get_dash|get_2stepjump)')
 TAG_RE = re.compile(r'<[^>]*>')
 EXT_RE = re.compile(r'<ext:(\d+)>')
 WHITESPACE_RE = re.compile(r'\s+')
-ROO_HTML = '<span class="roo" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
+ROO_HTML = '<span class="roo roo-runes" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
 TALK_FILE_RE = re.compile(r'^talk([cm]\d{3})')
 CAST_CODE_RE = re.compile(r'^CAST_[A-Z](\d{3})$')
 PORTRAIT_DIR = Path('itp') / str(GAME_ID)
