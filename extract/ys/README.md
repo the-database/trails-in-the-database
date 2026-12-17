@@ -31,6 +31,24 @@ the compiled script format, which Felghana and Ys VI share. About 1% of rows
 have no speaker: the protagonist's lines in a branch for "anyone but
 Yunica". There are no place names (they exist only in the English program).
 
+## Ys: The Oath in Felghana (game 3)
+
+Felghana's archives unpack the same way, into
+`~/Documents/programming/Falcom/data/ysf`; here `data.ni` is the English and
+`data_us.ni` the Japanese:
+
+```
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/ysf/data "$R/data.ni"
+python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/ysf/data_us "$R/data_us.ni"
+python 3-felghana-extractscripts-database.py   # -> felghana.sql, felghana-places.sql, felghana-game.sql
+```
+
+Its scripts are an older version of Origin's format, described in the
+extractor's docstring. The English rewrote a few scenes' branches; where a
+block's lines don't match in number, its lines go in as rows in one
+language (about 170 rows). Place names are the developers' map names from
+`map/scenelist.sl`, translated ("Town Road", "Quarry 1-2").
+
 ## Ys: Memories of Celceta (game 4)
 
 `4-celceta-extractscripts-database.py` also reads the Steam install directly
