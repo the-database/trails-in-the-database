@@ -1,10 +1,10 @@
-"""Extract Ys Origin (game 99) dialogue into origin.sql.
+"""Extract Ys Origin (game 0, as it is set before Ys I) dialogue into
+origin.sql.
 
-Origin has no number in the series, so it takes id 99 (100 and up mean
-remakes in the database). Its data is in the NNI archives of the Steam
-install, unpacked with Kyuuhachi's nani.py (see README.md) into `YSO_DATA`
-(default ~/Documents/programming/Falcom/data/yso): `data/` from data.ni
-(Japanese) and `data_us/` from data_us.ni (English).
+Its data is in the NNI archives of the Steam install, unpacked with
+Kyuuhachi's nani.py (see README.md) into `YSO_DATA` (default
+~/Documents/programming/Falcom/data/yso): `data/` from data.ni (Japanese)
+and `data_us/` from data_us.ni (English).
 
 Scripts are `map/<area>/<map>/*.xso`, magic `XSR`: a u32 code length in
 words at 0x1c and a string count at 0x20, the code from 0x24, then the
@@ -43,7 +43,7 @@ import struct
 import sys
 from pathlib import Path
 
-GAME_ID = 99
+GAME_ID = 0
 GAME_ROW = ('Ys Origin', 'Ys Origin', 'イース・オリジン')
 
 ROOT = Path(os.environ.get('YSO_DATA', Path.home() / 'Documents' / 'programming' / 'Falcom' / 'data' / 'yso'))

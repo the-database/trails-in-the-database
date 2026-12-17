@@ -4,10 +4,18 @@ Extractors for the Ys site, a sibling of Trails in the Database on the same
 API and frontend code. The Ys database has the same schema as `trails`, so
 the output loads the same way; only the data differs.
 
-## Ys Origin (game 99)
+## Game ids
 
-Origin is stored as game 99: the site shows it as 0, but 0 means "all
-games" in the app, and 100 and up mean remakes in the database. Its data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
+A game's id is its number in the series (Origin, set before Ys I, is 0),
+plus 100 for each version of that number already on the site: a second
+Ys X would be 110, a third 210. Ids never change. Which version of a number
+is the main one is kept apart: the others have `game.remake_of` set to it,
+and `MAIN_VERSION` in the web repo's `src/sites/ys/series.js` names it when
+it isn't the plain number.
+
+## Ys Origin (game 0)
+
+Origin's data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
 [nani.py](https://gist.github.com/Kyuuhachi/42b6acd38a99f7cc8d924286617a9c02)
 unpacks (`-X utf8` keeps its console output from failing on Windows; it is
 slow without numpy). `R` is the install's `release` folder:
@@ -15,7 +23,7 @@ slow without numpy). `R` is the install's `release` folder:
 ```
 python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/yso/data "$R/data.ni"
 python -X utf8 nani.py -o ~/Documents/programming/Falcom/data/yso/data_us "$R/data_us.ni"
-python 99-origin-extractscripts-database.py   # -> origin.sql, origin-places.sql, origin-game.sql
+python 0-origin-extractscripts-database.py   # -> origin.sql, origin-places.sql, origin-game.sql
 ```
 
 The extractor only reads `map/**/*.xso` and `misc/`. Its docstring describes
