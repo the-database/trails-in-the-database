@@ -6,8 +6,8 @@ the output loads the same way; only the data differs.
 
 ## Ys Origin (game 99)
 
-Origin has no number, so it takes 99 (100 and up mean remakes in the
-database). Its data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
+Origin is stored as game 99: the site shows it as 0, but 0 means "all
+games" in the app, and 100 and up mean remakes in the database. Its data is in NNI archives (`.na`/`.ni`), which Kyuuhachi's
 [nani.py](https://gist.github.com/Kyuuhachi/42b6acd38a99f7cc8d924286617a9c02)
 unpacks (`-X utf8` keeps its console output from failing on Windows; it is
 slow without numpy). `R` is the install's `release` folder:
