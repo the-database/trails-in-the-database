@@ -114,6 +114,21 @@ the player-name codes in both languages, unused untranslated script copies
 skipped); the docstring lists them. Only `map/` and `misc/` are read.
 Places are the map names.
 
+## Ys SEVEN (game 7)
+
+Reads the Steam install directly (`YS7_DIR`); nothing needs unpacking:
+
+```
+python 7-ys7-extractscripts-database.py   # -> ys7.sql, ys7-places.sql, ys7-game.sql
+```
+
+The text is in `lang/<en|ja>/text/script.dbin` tables that the compiled
+scripts (Celceta's format) name by row; the two languages pair exactly by
+row. Speakers come from name boxes, face codes and each map's `.arg` NPC
+list; the docstring has the order. NPCs often have a personal name in
+English and a description in Japanese ("Michael Wootton" / 熱心な学者), as in
+the game.
+
 ## Ys VIII: Lacrimosa of Dana (game 8)
 
 `8-ys8-extractscripts-database.py` reads the Steam install directly: Ys VIII
@@ -171,7 +186,7 @@ psql -d ys -c "CREATE OR REPLACE FUNCTION is_debug_fname(text) RETURNS boolean
 
 Then load each game (game row first: `script` and `file` reference it; the
 other games are the same with `ysx*.sql`, `celceta*.sql`, `origin*.sql`,
-`felghana*.sql`, `ys1*.sql`, `ys2*.sql` and `ys6*.sql`)
+`felghana*.sql`, `ys1*.sql`, `ys2*.sql`, `ys6*.sql` and `ys7*.sql`)
 and refresh the materialized views, `game_chr_mv` before `chr_detail_mv`:
 
 ```
