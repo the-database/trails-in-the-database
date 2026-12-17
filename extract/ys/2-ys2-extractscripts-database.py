@@ -37,8 +37,9 @@ answers (flag 0x2000), last first, then the question; it is shown question
 first. About 1,500 lines, mostly the gift and fire-magic reactions from
 record 4200 on, are picked by the program, not by a call; runs of ten or more
 go in "reactions" files with no speaker, shorter runs stay in their
-conversation. Roo speech (#R#) is in a Roo font, with 1 for a space; the
-site's HTML blurs it until clicked (ROO_HTML).
+conversation. Roo speech (#R#) is in the Roo runes, with 1 for a space; the
+site sets it in them (ys-roo-font.py's ys2-roo.woff) and shows the letters
+when it is clicked (ROO_HTML).
 
 The two languages' message calls are in the same order, so they pair
 records; the records between two such pairs are aligned by their headers,
@@ -97,9 +98,9 @@ CONTROL_CHARS = '　がじずぜぞだでど※\nばッ※アイラスマリル�
 
 # Roo speech: #R#...#R#, or closed by a lone # or the record's end.
 ROO_RE = re.compile(r'#R#(.*?)(?:#R#|#|$)', re.S)
-# Roo speech in the site's HTML: blurred until clicked (it is drawn in the
-# game's Roo alphabet, which the player can't read).
-ROO_HTML = '<span class="roo" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
+# Roo speech in the site's HTML: in the Roo runes until clicked (the game
+# draws it in them; the player can't read it).
+ROO_HTML = '<span class="roo roo-runes roo-ys2" role="button" tabindex="0" title="Roo speech: click to read">{}</span>'
 ROO_START, ROO_END = '\x01', '\x02'
 REACTIONS = ('reactions', 'Reactions', '反応')
 REACTION_MIN = 10

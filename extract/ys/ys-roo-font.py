@@ -5,7 +5,7 @@ in the game's NNI archive (read as `ys-portraits.py` reads it; `YSO_DIR`,
 default the Steam "Ys Origin" folder): a column of square cells, white
 strokes with a soft dark outline on a green (0,127,0) key, 40 px in
 extfont40.bmp. Cells 0-7 are emoticons, 8-11 "EX" placeholders, 12-37 the
-runes for a-z and 38-51 runes no text uses.
+runes for a-z and 38-51 more runes, which Origin's text doesn't use.
 
 Japanese text picks a cell with `<ext:N>`; English text is in `<roo>`
 messages, where the program (yso_win.exe, the text layout around 0x5eff3a)
@@ -13,14 +13,22 @@ draws a letter of either case as its rune (A/a -> 12 ... Z/z -> 37) and
 these symbols as emoticons: * -> 1, @ -> 2, $ -> 3, ^ -> 4, { -> 5,
 } -> 6, # -> 7. Anything else (spaces, ! ? .) is in the normal font.
 
-The font maps the same characters, so the site can set Roo text in it. Each
+Ys II Chronicles has the same runes, 14 px at most (`init/font_16.ski`, as
+Shift-JIS 84C0-84ED), so its font is made from Origin's sharper cells. In
+its `#R#` text (ys2plus.exe, the layout at 0x471b90 and the table at
+0x4fb0a0) a-z are the runes (cells 12-37), 1-5 blanks (the extractor makes 1
+a space and 2 an apostrophe), and the capitals A D E F I J K N O P S T U V
+are Origin's cells 38-51 in that order (letter pairs: "maSer" is master,
+"Te" the); Y is y's rune.
+
+Each font maps its game's characters, so the site can set Roo text in it. Each
 cell's brightness is the glyph (the outline is left out), scaled up 8x with
 ImageMagick (`magick` on PATH) to smooth the 40 px edges, thresholded,
-traced and simplified. The result is a WOFF 1.0 file (zlib), written as
-`yso-roo.woff` in the current directory; copy it to the frontend's
-`src/sites/ys/fonts/`.
+traced and simplified. The results are WOFF 1.0 files (zlib), written as
+`yso-roo.woff` (Origin) and `ys2-roo.woff` (Ys II) in the current
+directory; copy them to the frontend's `src/sites/ys/fonts/`.
 
-    python ys-roo-font.py   # -> yso-roo.woff
+    python ys-roo-font.py   # -> yso-roo.woff, ys2-roo.woff
 """
 
 import importlib.util
@@ -37,10 +45,17 @@ UPM = 1000                  # font units per em; a cell is one em
 UNIT = UPM / CELL / UP      # font units per upscaled pixel
 TOLERANCE = 1.0             # simplification, in upscaled pixels
 SIDE = 2 * UP               # side bearing, in upscaled pixels (2 px)
-FAMILY = 'Ys Origin Roo'
 
 LETTER_FIRST = 12
+LETTERS = {ch: LETTER_FIRST + i for i, ch in enumerate('abcdefghijklmnopqrstuvwxyz')}
 SYMBOLS = {'*': 1, '@': 2, '$': 3, '^': 4, '{': 5, '}': 6, '#': 7}
+YS2_CAPITALS = dict(zip('ADEFIJKNOPSTUV', range(38, 52)), Y=LETTERS['y'])
+# File -> (family, {character: cell}).
+FONTS = {
+    'yso-roo.woff': ('Ys Origin Roo', {**LETTERS, **{ch.upper(): c for ch, c in LETTERS.items()},
+                                       **SYMBOLS}),
+    'ys2-roo.woff': ('Ys II Roo', {**LETTERS, **YS2_CAPITALS}),
+}
 
 
 def load_portraits_module():
@@ -51,12 +66,11 @@ def load_portraits_module():
     return module
 
 
-def read_cells():
-    """{cell: (w, h, [0/1 rows])} of the upscaled, thresholded cells used."""
+def read_cells(wanted):
+    """{cell: (w, h, [0/1 rows])} of the upscaled, thresholded cells."""
     yp = load_portraits_module()
     files = yp.nni_files(yp.GAMES['origin']['dir'] / 'release' / 'data.ni', 'image/extfont')
     bmp = files['image/extfont40.bmp']
-    wanted = sorted(set(SYMBOLS.values()) | set(range(LETTER_FIRST, LETTER_FIRST + 26)))
     out = {}
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / 'extfont40.bmp'
@@ -215,9 +229,9 @@ def cmap_table(char_to_glyph):
     return struct.pack('>HHHHI', 0, 1, 3, 1, 12) + sub
 
 
-def name_table():
-    names = {1: FAMILY, 2: 'Regular', 3: FAMILY.replace(' ', '') + '-Regular', 4: FAMILY,
-             5: 'Version 1.0', 6: FAMILY.replace(' ', '') + '-Regular'}
+def name_table(family):
+    names = {1: family, 2: 'Regular', 3: family.replace(' ', '') + '-Regular', 4: family,
+             5: 'Version 1.0', 6: family.replace(' ', '') + '-Regular'}
     records, data = b'', b''
     for nid, text in names.items():
         raw = text.encode('utf-16-be')
@@ -226,7 +240,7 @@ def name_table():
     return struct.pack('>HHH', 0, len(names), 6 + 12 * len(names)) + records + data
 
 
-def font_tables(glyphs, char_to_glyph):
+def font_tables(glyphs, char_to_glyph, family):
     glyf, loca = b'', [0]
     for _adv, _lsb, contours in glyphs:
         glyf += glyf_entry(contours)
@@ -253,7 +267,7 @@ def font_tables(glyphs, char_to_glyph):
     post = struct.pack('>IIhhIIIII', 0x30000, 0, -100, 50, 0, 0, 0, 0, 0)
     return {'OS/2': os2, 'cmap': cmap_table(char_to_glyph), 'glyf': glyf, 'head': head,
             'hhea': hhea, 'hmtx': hmtx, 'loca': struct.pack(f'>{len(loca)}I', *loca),
-            'maxp': maxp, 'name': name_table(), 'post': post}
+            'maxp': maxp, 'name': name_table(family), 'post': post}
 
 
 def checksum(data):
@@ -297,19 +311,16 @@ def woff(font):
 
 
 def main():
-    cells = read_cells()
-    glyphs, glyph_of = build_glyphs(cells)
-    char_to_glyph = {}
-    for i in range(26):
-        g = glyph_of[LETTER_FIRST + i]
-        char_to_glyph[ord('a') + i] = char_to_glyph[ord('A') + i] = g
-    for ch, cell in SYMBOLS.items():
-        char_to_glyph[ord(ch)] = glyph_of[cell]
-    font = sfnt(font_tables(glyphs, char_to_glyph))
-    Path('yso-roo.woff').write_bytes(woff(font))
-    points = sum(len(c) for _a, _l, cs in glyphs for c in cs)
-    print(f'yso-roo.woff: {len(glyphs) - 1} glyphs, {points} points, '
-          f'{len(font)} bytes as TTF, {Path("yso-roo.woff").stat().st_size} as WOFF', file=sys.stderr)
+    all_cells = read_cells(sorted({c for _f, chars in FONTS.values() for c in chars.values()}))
+    for name, (family, chars) in FONTS.items():
+        # Every font has the a-z runes, whose lowest ink is the baseline.
+        glyphs, glyph_of = build_glyphs({c: all_cells[c] for c in set(chars.values())})
+        char_to_glyph = {ord(ch): glyph_of[cell] for ch, cell in chars.items()}
+        font = sfnt(font_tables(glyphs, char_to_glyph, family))
+        Path(name).write_bytes(woff(font))
+        points = sum(len(c) for _a, _l, cs in glyphs for c in cs)
+        print(f'{name}: {len(glyphs) - 1} glyphs, {points} points, '
+              f'{len(font)} bytes as TTF, {Path(name).stat().st_size} as WOFF', file=sys.stderr)
 
 
 if __name__ == '__main__':

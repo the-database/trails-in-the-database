@@ -46,10 +46,10 @@ HTML is a `<span class="roo roo-runes">` that the site sets in those runes,
 showing the letters when clicked. The font is made from the game's glyphs by
 `ys-roo-font.py` (needs `magick`; its docstring has the letter and emoticon
 mapping, from the program); copy its `yso-roo.woff` to the frontend's
-`src/sites/ys/fonts/`:
+`src/sites/ys/fonts/` with Ys II's `ys2-roo.woff`:
 
 ```
-python ys-roo-font.py   # -> yso-roo.woff
+python ys-roo-font.py   # -> yso-roo.woff, ys2-roo.woff
 ```
 
 Portraits: each line names a face of its speaker, an image in the
@@ -121,8 +121,9 @@ come from the bytecode's message calls and a name table in the Steam program.
 The docstring describes the format. Files are grouped as for Ys I. About 1,500
 lines the program picks itself (mostly gift and fire-magic reactions) have no
 speaker and go in "reactions" files. Roo speech (#R#, about 20 rows) is a
-`<span class="roo">`, blurred on the site until clicked (Ys II's own Roo
-font is not decoded).
+`<span class="roo roo-runes roo-ys2">`, shown in the Roo runes until
+clicked: Ys II has the same runes as Origin, so `ys-roo-font.py` also makes
+its font (`ys2-roo.woff`) from Origin's glyphs.
 
 Portraits: as for Ys I, in both sets of art. Ys II's people are drawn in its
 shop scenes (Lilia at home, her mother Banoa, Guido, Jade, Nurse Sarina,
