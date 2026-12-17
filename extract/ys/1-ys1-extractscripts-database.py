@@ -41,6 +41,16 @@ same character (the one speaking most), named after the first string id and
 the character ("0412_doctor_bludo"); narration-only conversations join the
 file before them. Each file's place name is its character's name.
 
+Portraits: the game shows no faces in dialogue, but its event pictures and
+shops draw the main people and the shopkeepers, in two sets of art the player
+picks from: Complete (2001), in pc_icon_html, and Chronicles (2009), in
+evo_icon_html (the site's switch, as for Trails' Evolution faces). FACES
+names who is who, by the speaker's English name (checked against the art and
+the notebook's sprites); `ys-portraits.py ys1` crops the faces to
+`itp/1/cp_<face>.webp` and `itp/1/ch_<face>.webp`. Run it first, in the same
+directory: the columns name only the images it wrote. Everyone else (most of
+the townsfolk) has no picture.
+
 Text: `\\n` breaks lines; `#0N` (colors) and, in Japanese, `>N` and `<N`
 (spacing) are dropped.
 
@@ -77,6 +87,32 @@ NARRATION = 0
 CODE_RE = re.compile(r'#0\d|[<>]\d')
 WHITESPACE_RE = re.compile(r'\s+')
 DROP_RE = re.compile(r'^Line cut from PC88 version$')
+PORTRAIT_DIR = Path('itp') / str(GAME_ID)
+PORTRAIT_HTML = '<img class="itp-ys" width="160" height="160" src="itp/{game}/{name}.webp?v=2"/>'
+# Speaker (English name) -> face, in both sets. Event pictures: Reah (hooded, with her
+# harmonica), Sara, Feena, Dogi, Luta Gemma, Raba and Dark Fact. Shops: each
+# keeper's shop (Rosetty's Weaponry, Dios' Armory, Klaus' Clinic, Pim's Pawn,
+# the Mayor's Home, Jeba's Home, the Thieves' Den, the Militia HQ, Bludo's
+# Clinic).
+FACES = {
+    'Reah': 'ev_000',
+    'Sara': 'ev_010',
+    'Feena': 'ev_030',
+    'Dogi': 'ev_041',
+    'Luta Gemma': 'ev_051',
+    'Raba': 'ev_060',
+    'Dark Fact': 'ev_090',
+    'Rosetty': 'shop_000',
+    'Dios': 'shop_010',
+    'Lisa': 'shop_040',
+    'Pim': 'shop_060',
+    'Mayor Robels': 'shop_070',
+    'Jeba': 'shop_080',
+    'Goban': 'shop_100',
+    'Slaff': 'shop_110',
+    'Ayla': 'shop_130a',
+    'Doctor Bludo': 'shop_130b',
+}
 # The Japanese name list has Adol as アドルさん (how others address him).
 JP_NAME_FIXES = {'アドルさん': 'アドル'}
 
@@ -210,6 +246,17 @@ def main():
             return ''
         return en.get(spk, '') if lang == 'en' else JP_NAME_FIXES.get(jp.get(spk, ''), jp.get(spk, ''))
 
+    if not PORTRAIT_DIR.is_dir():
+        print(f'no {PORTRAIT_DIR}: run ys-portraits.py ys1 here first for portraits', file=err)
+
+    def portrait(spk, art):
+        """The <img> of the speaker's face in one set ('cp' Complete, 'ch'
+        Chronicles), or ''."""
+        face = FACES.get(name(spk, 'en'))
+        if face and (PORTRAIT_DIR / f'{art}_{face}.webp').exists():
+            return PORTRAIT_HTML.format(game=GAME_ID, name=f'{art}_{face}')
+        return ''
+
     stats = collections.Counter()
     files = []   # [fname, lead speaker, [(e, j)]]
     segments = []
@@ -261,7 +308,9 @@ def main():
             row += 1
             rows.append((GAME_ID, fname, 1, row, name(spk, 'en'), render(en_lines, False),
                          render(en_lines, True), name(spk, 'ja'), render(jp_lines, False),
-                         render(jp_lines, True), '', ''))
+                         render(jp_lines, True), '', portrait(spk, 'cp'), portrait(spk, 'ch')))
+            stats['Complete portraits'] += bool(rows[-1][-2])
+            stats['Chronicles portraits'] += bool(rows[-1][-1])
         if row:
             stats['files'] += 1
             if lead in (REACTIONS, FIELD):
@@ -270,7 +319,7 @@ def main():
                 places[fname] = (name(lead, 'en'), name(lead, 'ja'))
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
-            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html')
     out = [f'delete from script where game_id = {GAME_ID};\n']
     for r in rows:
         stats['no English'] += not r[5]
@@ -298,6 +347,8 @@ def main():
           f'(one-language rows: {stats["one-language rows"]}); with no speaker: {stats["no speaker"]}; '
           f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}; '
           f'dropped: {stats["dropped"]}; system strings left out: {stats["system strings"]}', file=err)
+    print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
+          f'{stats["Chronicles portraits"]} Chronicles', file=err)
 
 
 if __name__ == '__main__':

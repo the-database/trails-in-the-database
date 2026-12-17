@@ -77,6 +77,23 @@ has no script files, so a "file" here is a run of conversations led by one
 character, named after them ("0412_doctor_bludo"), and that name is its
 place name. Rows without a speaker are narration and menu choices.
 
+Portraits: the game shows no faces in dialogue, but its event pictures and
+shop scenes draw the main people and the shopkeepers, in two sets of art the
+player chooses between: Complete (2001) and Chronicles (2009).
+`ys-portraits.py ys1` crops the faces of both from the Steam install's
+`release/data_ys1.ni` (`YS1_DIR`, default the Steam "Ys I" folder), as
+`cp_<face>` and `ch_<face>`, and the extractor's `FACES` says whose face each
+is. Complete goes in `pc_icon_html`, the default, and Chronicles in
+`evo_icon_html`, the site's switch (as for Trails' Evolution faces). Run it
+before the extractor, in the same folder, and copy `itp/1/` to the site root:
+
+```
+python ys-portraits.py ys1   # -> itp/1/{cp,ch}_{ev_<n>,shop_<n>}.webp (34 files)
+python 1-ys1-extractscripts-database.py
+```
+
+About half the rows have one; most townsfolk have no picture.
+
 ## Ys II Chronicles (game 2)
 
 English from the Steam release, Japanese from the same disc as Ys I. Put

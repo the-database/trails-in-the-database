@@ -1,6 +1,7 @@
 """Convert a Ys game's dialogue portraits to WebP for the site's portrait
 column (`script.pc_icon_html`).
 
+    python ys-portraits.py ys1        # -> itp/1/{cp,ch}_{ev_<n>,shop_<n>}.webp
     python ys-portraits.py celceta    # -> itp/4/f_<face>.webp
     python ys-portraits.py ys7        # -> itp/7/f_<face>.webp
     python ys-portraits.py origin     # -> itp/0/f_<cast>_<face>.webp
@@ -87,6 +88,19 @@ out (YS9_SKIP): the quest pictures of a group, of a role rather than a person,
 of the masked maid without her mask (it would give away who she is), and the
 pictures that serve under more than one name (a disguise).
 
+Ys I Chronicles (`YS1_DIR`, the Steam "Ys I" folder) shows no faces in
+dialogue; its people are drawn only in the event pictures and the shops, BMPs
+in `release/data_ys1.ni` (see `nni_files`). The player picks one of two sets
+of art, and both are made: Complete (2001), `cp_<face>`, from
+`bmp/ev_<n>.bmp` (on blue, 0,0,255) and `bmp/shopf_<n>.bmp` (344x320; the
+same pictures as `shop_<n>.bmp`, larger); and Chronicles (2009), `ch_<face>`,
+from `bmp/evf_<n>n.bmp` (592x320, on green, 0,255,0) and `bmp/shopf_<n>n.bmp`.
+The backgrounds of the event pictures are made transparent. They are 8-bit:
+a 40-byte BITMAPINFOHEADER, a palette of BGRx entries, and rows of indices,
+bottom row first, each padded to 4 bytes. YS1_COMPLETE and YS1_CHRONICLES
+pick, for each set, the pictures of the people who speak and the square of
+each face; the extractor names who is who.
+
 Ys X (`YSX_TBL`, as for its extractor): the field-banter and talk faces,
 `avfc<face>.dds` and `tkfc<face>.dds`, staged from asset_image.p3a by
 p3a-extract.py into `asset/dx11/image/` (see README.md); they are BC7 DDS,
@@ -119,6 +133,10 @@ from pathlib import Path
 
 STEAM = Path(r'C:\Program Files (x86)\Steam\steamapps\common')
 GAMES = {
+    'ys1': {
+        'id': 1,
+        'dir': Path(os.environ.get('YS1_DIR', STEAM / 'Ys I')),
+    },
     'celceta': {
         'id': 4,
         'dir': Path(os.environ.get('YSC_DIR', STEAM / 'Ys Memories of Celceta')),
@@ -153,6 +171,48 @@ GAMES = {
                                    / 'ysx_extract')) / 'asset' / 'dx11' / 'image',
     },
 }
+
+# Ys I: set -> (background colour, face -> (picture in bmp/, square: left,
+# top, edge)). shop_130 has two people, the nurse (a) and the doctor (b).
+YS1_COMPLETE = {
+    'ev_000': ('ev_000', (35, 0, 190)),
+    'ev_010': ('ev_010', (45, 0, 190)),
+    'ev_030': ('ev_030', (50, 0, 190)),
+    'ev_041': ('ev_041', (45, 0, 190)),
+    'ev_051': ('ev_051', (55, 0, 190)),
+    'ev_060': ('ev_060', (55, 15, 190)),
+    'ev_090': ('ev_090', (38, 5, 190)),
+    'shop_000': ('shopf_000', (115, 0, 180)),
+    'shop_010': ('shopf_010', (82, 0, 180)),
+    'shop_040': ('shopf_040', (84, 0, 180)),
+    'shop_060': ('shopf_060', (86, 0, 180)),
+    'shop_070': ('shopf_070', (58, 0, 180)),
+    'shop_080': ('shopf_080', (100, 0, 180)),
+    'shop_100': ('shopf_100', (92, 10, 180)),
+    'shop_110': ('shopf_110', (49, 0, 180)),
+    'shop_130a': ('shopf_130', (0, 10, 160)),
+    'shop_130b': ('shopf_130', (171, 40, 170)),
+}
+YS1_CHRONICLES = {
+    'ev_000': ('evf_000n', (70, 0, 170)),
+    'ev_010': ('evf_010n', (348, 0, 170)),
+    'ev_030': ('evf_030n', (370, 0, 170)),
+    'ev_041': ('evf_041n', (382, 0, 170)),
+    'ev_051': ('evf_051n', (395, 0, 170)),
+    'ev_060': ('evf_060n', (370, 0, 170)),
+    'ev_090': ('evf_090n', (105, 0, 170)),
+    'shop_000': ('shopf_00n', (50, 0, 180)),
+    'shop_010': ('shopf_01n', (125, 0, 180)),
+    'shop_040': ('shopf_04n', (134, 0, 180)),
+    'shop_060': ('shopf_06n', (70, 0, 180)),
+    'shop_070': ('shopf_07n', (70, 0, 180)),
+    'shop_080': ('shopf_08n', (82, 0, 180)),
+    'shop_100': ('shopf_10n', (90, 0, 180)),
+    'shop_110': ('shopf_11n', (75, 0, 180)),
+    'shop_130a': ('shopf_13n', (20, 0, 170)),
+    'shop_130b': ('shopf_13n', (174, 35, 170)),
+}
+YS1_SETS = {'cp': ((0, 0, 255), YS1_COMPLETE), 'ch': ((0, 255, 0), YS1_CHRONICLES)}
 
 ITP_RAW_MAGIC = 0x40108810
 ITP_1004 = 1004
@@ -438,6 +498,33 @@ def aia_faces(game, key):
             yield f'f_{m.group(1)}_{face:02d}', crop(cw, canvas, *crop_box)
 
 
+def decode_bmp8(data, key=None):
+    """(w, h, RGBA) of an 8-bit BMP; the palette colour `key` is transparent."""
+    off, = struct.unpack_from('<I', data, 10)
+    header, w, h, _planes, bpp, comp = struct.unpack_from('<IiiHHI', data, 14)
+    if bpp != 8 or comp != 0:
+        raise ValueError(f'BMP: {bpp} bits, compression {comp}')
+    palette = []
+    for i in range(14 + header, off, 4):
+        b, g, r = data[i:i + 3]
+        palette.append(bytes((r, g, b, 0 if (r, g, b) == key else 255)))
+    stride = (w + 3) & ~3
+    rows = []
+    for y in range(abs(h)):
+        src = (abs(h) - 1 - y) if h > 0 else y
+        rows.append(b''.join(palette[i] for i in data[off + src * stride:off + src * stride + w]))
+    return w, abs(h), b''.join(rows)
+
+
+def ys1_faces(game, _key):
+    """(cp_<face> | ch_<face>, (w, h, rgba)) of each face of both sets."""
+    files = nni_files(game['dir'] / 'release' / 'data_ys1.ni', 'bmp/')
+    for prefix, (key, faces) in YS1_SETS.items():
+        for name, (picture, square) in faces.items():
+            w, _h, rgba = decode_bmp8(files[f'bmp/{picture}.bmp'], key)
+            yield f'{prefix}_{name}', crop(w, rgba, *square)
+
+
 def falcom3(data, p):
     """Decompress a FALCOM3 stream at p: u32 flags, block count, compressed
     size, segment size, output size; then blocks of u32 size (counting the
@@ -537,7 +624,7 @@ def ysx_faces(game, _key):
 
 
 DECODERS = {'celceta': celceta_face, 'ys7': ys7_face}
-SOURCES = {'celceta': itp_faces, 'ys7': itp_faces,
+SOURCES = {'ys1': ys1_faces, 'celceta': itp_faces, 'ys7': itp_faces,
            'origin': aia_faces, 'felghana': aia_faces, 'ys6': aia_faces, 'ys8': ys8_faces,
            'ys9': ys9_faces, 'ysx': ysx_faces}
 
