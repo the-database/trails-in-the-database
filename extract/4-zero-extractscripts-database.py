@@ -25,6 +25,7 @@ they use the base file's DeclNpc and BuildStringList, whose talk_scena 1
 entries point at their functions.
   - char_id 0x00-0xFD -> local DeclNpc index, resolves via BuildStringList.
 SetChrName(name) latches a one-shot override for the current function.
+Menus are rows too: see MENU_OP.
 
 Output schema matches games 11-13: insert into script (...) with 12
 columns. op_name is populated with ChrTalk/NpcTalk/AnonymousTalk (the
@@ -51,6 +52,21 @@ OUTPUT = 'zero.sql'
 PARTY_OFFSET = 0x101
 
 DIALOGUE_OPS = ('ChrTalk', 'NpcTalk', 'AnonymousTalk')
+
+# Menus (dialogue choices, shops, elevators, ...) are one row each, speaker
+# Choice / 選択肢 and op_name 'Menu', listing the answers in
+# <div class="choices">. Menu(a, b, c, d, (answers...)) shows a fixed list;
+# MenuCmd(0, id) starts a built one, MenuCmd(1, id, text) adds an answer (the
+# script picks among variants: a leading ★ marks a state, such as the current
+# place or a dish already made, so it is
+# dropped and repeats merged) and MenuCmd(2, id, ...) shows it. A
+# MenuTitle(x, y, z, text) with no dialogue between it and the menu is the
+# menu's title. The debug maps (a0000 map/battle/flag select, ...) are left
+# out.
+MENU_OP = 'Menu'
+MENU_ID = 'MENU'
+CHOICE_NAMES = ('Choice', '選択肢')
+DEBUG_MENU_PREFIX = 'a0'
 
 WHITESPACE_RE = re.compile(r'[ \t]+')
 VOICE_RE = re.compile(r'#(\d+)V')
@@ -190,6 +206,9 @@ def parse_scena(path):
     fn_idx = -1
     talk_actor = None
     latched_name = ''
+    menus_ok = not os.path.basename(path).startswith(DEBUG_MENU_PREFIX)
+    menu_title = None
+    built = None        # answers of a MenuCmd menu being built
 
     for stmt in main_fn.body:
         if isinstance(stmt, ast.FunctionDef):
@@ -207,6 +226,8 @@ def parse_scena(path):
                     fn_idx += 1
                 talk_actor = None
                 latched_name = ''
+                menu_title = None
+                built = None
             continue
 
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
@@ -248,6 +269,34 @@ def parse_scena(path):
         if fn_idx < 0:
             continue
 
+        if name == 'MenuTitle':
+            texts = [v for v in (_const_value(a) for a in call.args) if isinstance(v, str)]
+            menu_title = texts[-1] if texts else None
+            continue
+
+        if name == 'Menu' and len(call.args) >= 5:
+            answers = _string_lines(call.args[4])
+            if answers is not None and menus_ok:
+                dialogues.append((fn_idx, MENU_OP, MENU_ID, menu_title,
+                                  [a.strip(' \u3000\x01') for a in answers], None, ''))
+            menu_title = None
+            continue
+
+        if name == 'MenuCmd' and call.args:
+            args = [_const_value(a) for a in call.args]
+            if args[0] == 0:
+                built = []
+            elif args[0] == 1 and built is not None and len(args) > 2 and isinstance(args[2], str):
+                text = args[2].strip(' \u3000\x01').lstrip('★').strip(' \u3000')
+                if text not in built:
+                    built.append(text)
+            elif args[0] == 2 and built is not None:
+                if menus_ok and built:
+                    dialogues.append((fn_idx, MENU_OP, MENU_ID, menu_title, built, None, ''))
+                built = None
+                menu_title = None
+            continue
+
         if name == 'TalkBegin' and call.args:
             v = _const_value(call.args[0])
             if isinstance(v, int):
@@ -272,6 +321,7 @@ def parse_scena(path):
                 char_id, npc_inline, lines = decoded
                 dialogues.append((fn_idx, name, char_id, npc_inline, lines,
                                   talk_actor, latched_name))
+                menu_title = None
 
     addressed = {char_id for (_fn, _op, char_id, _ni, _ln, _ta, _l) in dialogues
                  if isinstance(char_id, int)}
@@ -626,6 +676,30 @@ def render_dialogue(lines, wrap_voice):
     }
 
 
+def _menu_text(title, answers, html):
+    title = _render_segment(title, html) if title else ''
+    answers = [x for x in (_render_segment(a, html) for a in answers) if x]
+    if not html:
+        return (title + ' ' if title else '') + ' / '.join(answers)
+    head = f'<div class="choices-title">{title}</div>' if title else ''
+    return '<div class="choices">' + head + ''.join(f'<div>{a}</div>' for a in answers) + '</div>'
+
+
+def menu_row(stem, scene_idx, rownum, en_t, jp_t, en_fix=lambda s: s):
+    """A menu's row: (title, answers) are a parsed entry's [3] and [4]."""
+    def side(t, fix):
+        if t is None:
+            return '', ''
+        title = fix(t[3]) if t[3] else t[3]
+        answers = [fix(a) for a in t[4]]
+        return _menu_text(title, answers, False), _menu_text(title, answers, True)
+    en_search, en_html = side(en_t, en_fix)
+    jp_search, jp_html = side(jp_t, lambda s: s)
+    return [str(GAME_ID), stem, str(scene_idx), str(rownum),
+            CHOICE_NAMES[0], en_search, en_html, CHOICE_NAMES[1], jp_search, jp_html,
+            MENU_OP, '']
+
+
 def voice_wrap(html_text, voice_id):
     return (
         f'<a href="javascript:void(0)" class="dialogue-line" '
@@ -855,6 +929,10 @@ def main():
         for en_t, jp_t in pairs:
             canon = jp_t or en_t
             scene_idx, op_name, char_id, _, _, _, _ = canon
+            if op_name == MENU_OP:
+                rows.append(menu_row(stem, scene_idx, rownum, en_t, jp_t))
+                rownum += 1
+                continue
 
             jp_lines = jp_t[4] if jp_t else []
             en_lines = en_t[4] if en_t else []
