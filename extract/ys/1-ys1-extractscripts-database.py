@@ -30,6 +30,13 @@ for narration and menus), the next string id and the record's own id. The
 table is found by looking for records whose own id follows the previous
 one's. Both programs give the same speaker for every paired line.
 
+A choice is its question (a line whose next string id is 0) and then its
+answers: lines with no speaker whose next ids are their branches, not the
+line after them (the last may be 0, as "Leave" often is). One menu has no
+question: the line before it points at an empty record. The question is a
+row as any other line; the answers are one row after it, with the speaker
+CHOICE_NAMES and the answers listed (CHOICE_HTML).
+
 Ids 212-322 are characters' reactions to an item being used near them; they
 make one file, 0212_reactions. Ids 323-411 are system text (area and chapter
 names, menu words, error messages; speaker 0) and are left out. From 2783
@@ -83,6 +90,8 @@ FIELD = ('2783_field_text', 'Signs, doors and items', '看板・扉・アイテ�
 RECORD = 0x28                    # event record size
 REC_SPEAKER, REC_NEXT, REC_ID = 1, 2, 3
 NARRATION = 0
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
 
 CODE_RE = re.compile(r'#0\d|[<>]\d')
 WHITESPACE_RE = re.compile(r'\s+')
@@ -153,8 +162,9 @@ def jp_scena():
 
 # --- Event table ------------------------------------------------------------
 
-def speakers(exe, ids):
-    """{string id: speaker string id} from the program's event table."""
+def event_table(exe, ids):
+    """{string id: (speaker string id, next string id)} from the program's
+    event table."""
     data = exe.read_bytes()
     bases = collections.Counter()
     for pos in range(0, len(data) - 2 * RECORD, 4):
@@ -167,7 +177,36 @@ def speakers(exe, ids):
         rec = struct.unpack_from('<10I', data, base + i * RECORD)
         if rec[REC_ID] != i:
             raise SystemExit(f'{exe}: no event record for string {i}')
-        out[i] = rec[REC_SPEAKER]
+        out[i] = rec[REC_SPEAKER], rec[REC_NEXT]
+    return out
+
+
+def menu_answers(table, strings):
+    """{answer id: its menu's first answer id}."""
+    out = {}
+    for i in sorted(table):
+        if i in out or i - 1 not in table or table[i - 1][1] != 0:
+            continue
+        k = i
+        while k in table and strings.get(k) and table[k][0] == NARRATION and table[k][1] != k + 1:
+            out[k] = i
+            k += 1
+            if table[k - 1][1] == 0:
+                break
+        if k - i == 1 and table[i][1] == 0:
+            del out[i]          # a lone narration line ending a scene, not a menu
+    # A menu with no question: the line before points at an empty record, and
+    # two or more answers follow it.
+    for i in sorted(table):
+        if i in out or i + 1 in out or i - 1 in table or table.get(i - 2, (0, 0))[1] != i - 1:
+            continue
+        run = []
+        k = i
+        while k in table and strings.get(k) and table[k][0] == NARRATION and table[k][1] != k + 1:
+            run.append(k)
+            k += 1
+        if len(run) >= 2:
+            out.update((x, i) for x in run)
     return out
 
 
@@ -238,8 +277,11 @@ def main():
         raise SystemExit(f'{EN_SCENA}: not a scena.dat')
     jp = jp_scena()
     en_runs, jp_runs = conversations(en), conversations(jp)
-    en_spk = speakers(EN_EXE, [i for r in en_runs for i in r])
-    jp_spk = speakers(JP_EXE, [i for r in jp_runs for i in r])
+    en_table = event_table(EN_EXE, [i for r in en_runs for i in r])
+    jp_table = event_table(JP_EXE, [i for r in jp_runs for i in r])
+    en_spk = {i: spk for i, (spk, _) in en_table.items()}
+    jp_spk = {i: spk for i, (spk, _) in jp_table.items()}
+    en_menu, jp_menu = menu_answers(en_table, en), menu_answers(jp_table, jp)
 
     def name(spk, lang):
         if spk == NARRATION:
@@ -289,10 +331,39 @@ def main():
         first = (e_run or j_run)[0]
         files.append([f'{first:04d}_{slug(name(lead, "en") or "narration")}', lead, list(lines)])
 
+    def menu_of(e, j):
+        if e is not None and e in en_menu:
+            return 'en', en_menu[e]
+        if j is not None and j in jp_menu:
+            return 'jp', jp_menu[j]
+        return None
+
+    def choice_row(fname, row, answers):
+        en_ans = [render(clean_lines(en[e]), False) for e, _ in answers if e is not None]
+        jp_ans = [render(clean_lines(jp[j]), False) for _, j in answers if j is not None]
+        stats['menus'] += 1
+        stats['answers'] += len(answers)
+        return (GAME_ID, fname, 1, row, CHOICE_NAMES[0], ' / '.join(en_ans),
+                CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in en_ans)), CHOICE_NAMES[1],
+                ' / '.join(jp_ans), CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in jp_ans)),
+                '', '', '')
+
     rows, places = [], {}
     for fname, lead, lines in files:
         row = 0
-        for e, j in lines:
+        menu, answers = None, []
+        for e, j in lines + [(None, None)]:
+            found = menu_of(e, j)
+            if answers and found != menu:
+                row += 1
+                rows.append(choice_row(fname, row, answers))
+                answers = []
+            if found is not None:
+                menu = found
+                answers.append((e, j))
+                continue
+            if e is None and j is None:
+                continue
             en_lines = clean_lines(en[e]) if e is not None else []
             jp_lines = clean_lines(jp[j]) if j is not None else []
             if en_lines and DROP_RE.match(' '.join(en_lines)):
@@ -349,6 +420,7 @@ def main():
           f'dropped: {stats["dropped"]}; system strings left out: {stats["system strings"]}', file=err)
     print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
           f'{stats["Chronicles portraits"]} Chronicles', file=err)
+    print(f'choices: {stats["menus"]} menus, {stats["answers"]} answers', file=err)
 
 
 if __name__ == '__main__':

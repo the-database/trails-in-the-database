@@ -36,7 +36,11 @@ the argument bytes in CONTROL_ARGS (the game's own table at $80:D7B5) but for
   00          end of message          01  line break
   05, 0E      close the window        0F  wait for a button, new page
   06 n f      a choice of n answers (the lines that follow); two more bytes
-              if f has bit 7 set. 1C/1D jumps then test the answer
+              if f has bit 7 set. 1C/1D jumps then test the answer. The
+              question is a row as any other text; the answers are one
+              row after it, with the speaker CHOICE_NAMES and the answers
+              listed (CHOICE_HTML). An answer ends at a line break, the
+              last at the next control (a jump, window, speaker or page)
   09 n ...    open a window: n bytes of size and place
   0A ... 20   speaker name, glyphs up to a single 0x20 byte (shown 【 】)
   0B ... 20   location caption, likewise (shown 《 》)
@@ -117,6 +121,9 @@ CONTROL_ARGS = [0, 0, 3, 3, 3, 0, 3, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1,
 END, NEWLINE, WINDOW, WINDOW2, PAGE = 0x00, 0x01, 0x05, 0x0E, 0x0F
 OPEN, SPEAKER, CAPTION = 0x09, 0x0A, 0x0B
 CHOICE = 0x06
+CHOICE_SPEAKER = '\x00choice'   # a window of a choice's answers
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
 SPACE = 0x0C                 # a pause between words (shown as a space)
 SMALL_MODE, BIG_MODE = 0x11, 0x12
 # Controls that name another message: where in their arguments.
@@ -416,6 +423,8 @@ def control(d, i, code, tokens, small):
         tokens.append(('win',))
     elif code == SPACE:
         tokens.append(('ch', ' '))
+    elif code == CHOICE:
+        tokens.append(('choice', d[i]))
     elif code == SMALL_MODE:
         small = True
     elif code == BIG_MODE:
@@ -452,8 +461,27 @@ def chains(j):
 def windows(tokens):
     """Captions and windows: [speaker, [[line, ...] page, ...]]."""
     caps, wins, cur = [], [], None
+    left = 0                    # answers still to come in a choice
     for tok in tokens:
         kind = tok[0]
+        if left:
+            answers = cur[1][0]
+            if kind == 'ch':
+                answers[-1] += tok[1]
+                continue
+            if kind == 'nl':
+                if answers[-1].strip() and left > 1:
+                    left -= 1
+                    answers.append('')
+                elif answers[-1].strip():
+                    left, cur = 0, None
+                continue
+            left, cur = 0, None
+        if kind == 'choice':
+            cur = [CHOICE_SPEAKER, [['']]]
+            wins.append(cur)
+            left = tok[1]
+            continue
         if kind == 'cap':
             caps.append(tok[1].strip())
         elif kind == 'spk':
@@ -492,6 +520,15 @@ def render(pages, as_html):
     return WHITESPACE_RE.sub(' ', text).strip()
 
 
+def choice(pages, as_html):
+    """A choice's answers, listed."""
+    answers = [line for page in pages for line in page]
+    if not as_html:
+        return ' / '.join(answers)
+    return CHOICE_HTML.format(''.join(f'<div>{html.escape(a, quote=False)}</div>' for a in answers)) \
+        if answers else ''
+
+
 def real_dialogue(wins, glyphs):
     """Whether an unpaired Japanese message is dialogue, not stray bytes."""
     text = ''.join(line for _, pages in wins for page in pages for line in page)
@@ -513,7 +550,11 @@ def flatten(wins):
     first = wins[0][0]
     pages = []
     for spk, ps in wins:
-        if spk != first and spk:
+        if spk == CHOICE_SPEAKER:
+            ps = [[' / '.join(line for page in ps for line in page)]]
+        if spk == CHOICE_SPEAKER and first != CHOICE_SPEAKER:
+            ps = [[f'{CHOICE_NAMES[0]}: {ps[0][0]}']]
+        elif spk != first and spk:
             ps = [[f'{spk}: {ps[0][0]}'] + ps[0][1:]] + ps[1:]
         pages += ps
     return first, pages
@@ -532,6 +573,18 @@ def message_rows(jw, ew, stats):
             else:
                 stats['windows whose pages differ'] += 1
                 rows.append((js, jp, es, ep))
+        return rows
+    # Where the windows differ, the stretches between choices are paired on
+    # their own, if both languages have as many choices.
+    jc = [i for i, (spk, _) in enumerate(jw) if spk == CHOICE_SPEAKER]
+    ec = [i for i, (spk, _) in enumerate(ew) if spk == CHOICE_SPEAKER]
+    if jc and len(jc) == len(ec):
+        rows = []
+        for (j0, j1), (e0, e1) in zip(zip([-1] + jc, jc + [len(jw)]), zip([-1] + ec, ec + [len(ew)])):
+            if jw[j0 + 1:j1] or ew[e0 + 1:e1]:
+                rows += message_rows(jw[j0 + 1:j1], ew[e0 + 1:e1], stats)
+            if j1 < len(jw):
+                rows.append((CHOICE_SPEAKER, jw[j1][1], CHOICE_SPEAKER, ew[e1][1]))
         return rows
     stats['messages whose windows differ'] += 1
     return [(*flatten(jw), *flatten(ew))]
@@ -675,8 +728,15 @@ def main():
         row = 0
         for scene, js, jpages, es, epages in mod_rows:
             row += 1
-            rows.append((GAME_ID, fname, scene, row, es, render(epages, False), render(epages, True),
-                         js, render(jpages, False), render(jpages, True), '', ''))
+            if CHOICE_SPEAKER in (js, es):
+                stats['choices'] += 1
+                stats['answers'] += max(sum(map(len, jpages)), sum(map(len, epages)))
+                es, js = CHOICE_NAMES
+                rows.append((GAME_ID, fname, scene, row, es, choice(epages, False), choice(epages, True),
+                             js, choice(jpages, False), choice(jpages, True), '', ''))
+            else:
+                rows.append((GAME_ID, fname, scene, row, es, render(epages, False), render(epages, True),
+                             js, render(jpages, False), render(jpages, True), '', ''))
             speakers[(es, js)] += 1
         if row:
             stats['files'] += 1
@@ -720,6 +780,7 @@ def main():
           f'{stats["windows whose pages differ"]}; per message (windows differ): '
           f'{stats["messages whose windows differ"]}; leftover markup: {stats["leftover markup"]}',
           file=err)
+    print(f'choices: {stats["choices"]} rows, {stats["answers"]} answers', file=err)
     print('top speakers: ' + ', '.join(f'{e or "-"}/{j or "-"} {n}' for (e, j), n in speakers.most_common(12)),
           file=err)
     print(f'{time.time() - started:.1f}s', file=err)

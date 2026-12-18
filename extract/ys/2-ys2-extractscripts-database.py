@@ -33,8 +33,13 @@ that reads it. Actor 0 is narration; villagers and monsters have no name.
 A record's 0x4000 field names its next page, which is stored before it
 (4205 "Adol, where've you been?" -> 4204 -> 4203), so the call names the
 first page and the rest take its speaker and follow it. A choice is its
-answers (flag 0x2000), last first, then the question; it is shown question
-first. About 1,500 lines, mostly the gift and fire-magic reactions from
+answers (flag 0x2000), usually last first, then the question; it is shown
+question first. Opcode 0x8E shows it: a byte n, a u16 actor, then n - 1 u16
+records, the question and the answers in the order the menu lists them (the
+password gate asks one question three times, with the words in a new order
+each time). The question is a row as any other line; a menu's answers are
+one row after it, with the speaker CHOICE_NAMES and the answers listed
+(CHOICE_HTML). About 1,500 lines, mostly the gift and fire-magic reactions from
 record 4200 on, are picked by the program, not by a call; runs of ten or more
 go in "reactions" files with no speaker, shorter runs stay in their
 conversation. Roo speech (#R#) is in the Roo runes, with 1 for a space; the
@@ -84,6 +89,9 @@ ENC = 'cp932'
 SEED_MUL = 0x3D09
 SCRIPTS, TEXTS = 1, 5
 MSG_OP = 0x8D
+MENU_OP = 0x8E
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
 FLAG_LINK, FLAG_CHOICE, FLAG_ID, FLAG_POS = 0x4000, 0x8000, 0x2000, 0x1000
 NAME_FIRST, NAME_LAST = 14, 114
 FIRST_DIALOGUE = 337
@@ -200,6 +208,25 @@ def message_calls(scripts, n_records):
             actor, record = struct.unpack('<HH', m.group(1) + m.group(2))
             if actor < 0x400 and NAME_FIRST <= record < n_records:
                 out.append((s, actor, record))
+    return out
+
+
+def menus(scripts, recs):
+    """{answer record: (menu, position)} of every 0x8E menu: menu is (script,
+    offset), position the answer's place in the list."""
+    out = {}
+    for s, code in enumerate(scripts):
+        for m in re.finditer(bytes([MENU_OP]) + rb'([\x02-\x10])', code, re.S):
+            n, p = m.group(1)[0], m.end()
+            if p + 2 * n > len(code):
+                continue
+            ids = struct.unpack_from(f'<{n - 1}H', code, p + 2)
+            if not all(FIRST_DIALOGUE <= x < len(recs) for x in ids):
+                continue
+            if not all(parse_record(recs[x])[0] & FLAG_ID for x in ids[1:]):
+                continue
+            for pos, x in enumerate(ids[1:]):
+                out[x] = ((s, m.start()), pos)
     return out
 
 
@@ -327,6 +354,7 @@ def main():
     en_recs, jp_recs = section(en_data, TEXTS), section(jp_data, TEXTS)
     en_calls = message_calls(section(en_data, SCRIPTS), len(en_recs))
     jp_calls = message_calls(section(jp_data, SCRIPTS), len(jp_recs))
+    en_menus, jp_menus = menus(section(en_data, SCRIPTS), en_recs), menus(section(jp_data, SCRIPTS), jp_recs)
     names = actor_names(EN_EXE)
 
     def first_call(calls):
@@ -438,10 +466,39 @@ def main():
             continue
         files.append([f'{first:04d}_{slug(name(lead, "en")) if lead else "narration"}', lead, list(lines)])
 
+    def answer(e, j):
+        """((language, menu), position) if this record is a menu's answer."""
+        if e is not None and e in en_menus:
+            return ('en',) + en_menus[e][:1], en_menus[e][1]
+        if j is not None and j in jp_menus:
+            return ('jp',) + jp_menus[j][:1], jp_menus[j][1]
+        return None
+
+    def choice_row(fname, row, answers):
+        en = [render(clean_lines(en_text(e)), False) for _p, e, _j in answers if e is not None]
+        jp = [render(clean_lines(jp_text(j)), False) for _p, _e, j in answers if j is not None]
+        stats['menus'] += 1
+        stats['answers'] += len(answers)
+        return (GAME_ID, fname, 1, row, CHOICE_NAMES[0], ' / '.join(en),
+                CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in en)), CHOICE_NAMES[1],
+                ' / '.join(jp), CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in jp)), '', '', '')
+
     rows, places = [], {}
     for fname, lead, lines in files:
         row = 0
-        for e, j, actor in lines:
+        menu_key, answers = None, []
+        for e, j, actor in lines + [(None, None, None)]:
+            found = answer(e, j)
+            if answers and (found is None or found[0] != menu_key):
+                row += 1
+                rows.append(choice_row(fname, row, sorted(answers)))
+                answers = []
+            if found is not None:
+                menu_key = found[0]
+                answers.append((found[1], e, j))
+                continue
+            if e is None and j is None:
+                continue
             en_lines = clean_lines(en_text(e)) if e is not None else []
             jp_lines = clean_lines(jp_text(j)) if j is not None else []
             if not en_lines and not jp_lines:
@@ -494,6 +551,7 @@ def main():
           f'({stats["not shown by a message call"]} not shown by a message call); '
           f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}',
           file=err)
+    print(f'choices: {stats["menus"]} menus, {stats["answers"]} answers', file=err)
     print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
           f'{stats["Chronicles portraits"]} Chronicles', file=err)
 
