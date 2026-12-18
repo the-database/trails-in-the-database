@@ -24,8 +24,13 @@ Text: `\\n` breaks lines; tags (`<color:..>` and the like) are dropped. Both
 languages write the player's name, a setting that defaults to "Adol
 Christin", as `\\x1` (first name), `\\x2` (surname) and `\\x3` (both),
 filled in with the default; Japanese writes `\\x4` for the ・ in names
-(トレス・マリス). Japanese ruby is handled as in Felghana. Dialogue choices
-and item messages are other functions and are left out.
+(トレス・マリス). Japanese ruby is handled as in Felghana. A choice is, as in
+Felghana, 0x54, a 0x55 (text, label) per answer, then 0x56 (title), which
+shows it; it is one row, spoken by CHOICE_NAME, its title (when it has one)
+then its answers (CHOICE_HTML), where 0x56 is. The menus of map s_0551 (DEV_MENU_RE), the
+developers' chapter select, enemy and boss tests and story-flag setups, are
+left out (its prologue dialogue is kept). Item messages are other functions
+and are left out.
 
 Places are the map names in `map/scenelist.sl` (a u32 count at 4, then
 232-byte entries: the map folder at +4, its name at +84).
@@ -58,7 +63,13 @@ ENC = 'cp932'
 CLASS_CALL = 2
 CODE_START = 0x24
 WINDOW_MSG = 0x51
+MENU_INIT, MENU_ADD, MENU_SELECT = 0x54, 0x55, 0x56
 NARRATION_SLOT = 0
+MENU_SLOT = 'MENU'                  # the speaker slot of a choice's row
+DEV_MENU_RE = re.compile(r'^s_0551_')
+CHOICE_NAME = ('Choice', '選択肢')    # a choice row's speaker, English and Japanese
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
 
 # The player's name (the setting's default), and the Japanese name separator.
 NAME_CODES = {
@@ -120,21 +131,31 @@ def disassemble(path):
     return out, strings
 
 
-def blocks(path):
+def blocks(path, menus=True):
     """The script split at its jumps and other non-calls, as
     [(signature, messages)]: the block's other calls and how it ends, and its
-    dialogue as (slot, name or None, text, face)."""
+    dialogue as (slot, name or None, text, face); a choice is (MENU_SLOT,
+    title or None, (answers), -1)."""
     code, strings = disassemble(path)
 
     def string(i):
         return strings[i] if 0 <= i < len(strings) else None
 
-    out, calls, msgs = [], [], []
+    out, calls, msgs, answers = [], [], [], []
     for _, func, args in code:
         if func == WINDOW_MSG and len(args) == 4 and string(args[3]) is not None:
             msgs.append((args[0], string(args[2]) if args[2] != -1 else None, string(args[3]),
                          args[1]))
         elif func is not None:
+            if func == MENU_INIT:
+                answers = []
+            elif func == MENU_ADD and args and string(args[0]) is not None:
+                answers.append(string(args[0]))
+            elif func == MENU_SELECT:
+                if menus and answers:
+                    msgs.append((MENU_SLOT, string(args[0]) if args else None, tuple(answers),
+                                 -1))
+                answers = []
             calls.append((func, tuple(args)))
         else:
             out.append(((tuple(calls), len(args)), msgs))
@@ -143,9 +164,9 @@ def blocks(path):
     return out
 
 
-def pair_messages(en_path, jp_path):
+def pair_messages(en_path, jp_path, menus=True):
     """[(English message or None, Japanese message or None)]."""
-    en, jp = blocks(en_path), blocks(jp_path)
+    en, jp = blocks(en_path, menus), blocks(jp_path, menus)
     if [len(m) for _, m in en] == [len(m) for _, m in jp]:
         return [p for (_, e), (_, j) in zip(en, jp) for p in zip(e, j)]
     if len(en) == len(jp):
@@ -213,6 +234,22 @@ def render(lines, html):
     if html:
         return RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', '<br/>'.join(lines))
     return WHITESPACE_RE.sub(' ', RUBY_MARK_RE.sub(r'\1', ' '.join(lines))).strip()
+
+
+def choice_html(answers, title=''):
+    """A choice's HTML: its title (when it has one), then its answers."""
+    if not answers:
+        return ''
+    head = CHOICE_TITLE_HTML.format(title) if title else ''
+    return CHOICE_HTML.format(head + ''.join(f'<div>{x}</div>' for x in answers))
+
+
+def choice_search(answers, title=''):
+    """A choice's search text: its title, then its answers, ' / ' between them."""
+    def plain(x):
+        return WHITESPACE_RE.sub(' ', re.sub(r'<rt>.*?</rt>|<[^>]*>', ' ', x)).strip()
+    text = ' / '.join(plain(a) for a in answers)
+    return f'{plain(title)} {text}' if title and answers else text
 
 
 # --- Cast and places --------------------------------------------------------
@@ -298,8 +335,29 @@ def main():
         seen_content.add(content)
         folder = en_path.parent.name
         fname = f'{folder}_{en_path.stem}'
-        row, file_rows, untranslated = 0, [], 0
-        for e, j in pair_messages(en_path, jp_path):
+        row, file_rows, untranslated, choices = 0, [], 0, 0
+        for e, j in pair_messages(en_path, jp_path, not DEV_MENU_RE.search(fname)):
+            if (e or j)[0] == MENU_SLOT:
+                en_lines = [render(clean_lines(a, 'en'), True) for a in e[2]] if e else []
+                jp_lines = [render(clean_lines(a, 'ja'), True) for a in j[2]] if j else []
+                en_lines, jp_lines = [x for x in en_lines if x], [x for x in jp_lines if x]
+                en_title = render(clean_lines(e[1], 'en'), True) if e and e[1] else ''
+                jp_title = render(clean_lines(j[1], 'ja'), True) if j and j[1] else ''
+                if en_lines and JAPANESE_RE.search(' '.join(en_lines) + en_title):
+                    stats['untranslated choices'] += 1
+                    en_lines, en_title = [], ''
+                stats['choice titles'] += bool(en_title or jp_title)
+                if not en_lines and not jp_lines:
+                    continue
+                if not e or not j or not en_lines:
+                    stats['one-language rows'] += 1
+                row += 1
+                choices += 1
+                file_rows.append((GAME_ID, fname, 1, row, CHOICE_NAME[0],
+                                  choice_search(en_lines, en_title), choice_html(en_lines, en_title),
+                                  CHOICE_NAME[1], choice_search(jp_lines, jp_title),
+                                  choice_html(jp_lines, jp_title), '', ''))
+                continue
             en_lines = clean_lines(e[2], 'en') if e else []
             jp_lines = clean_lines(j[2], 'ja') if j else []
             if en_lines and JAPANESE_RE.search(' '.join(en_lines)):
@@ -327,10 +385,11 @@ def main():
                               render(en_lines, True), jpn, render(jp_lines, False),
                               render(jp_lines, True), '', icon))
         # Unused copies of scripts (map s_4611, the hidden map) were never translated.
-        if untranslated * 2 > row:
+        if untranslated * 2 > row - choices:
             stats['untranslated scripts skipped'] += 1
             continue
         stats['untranslated English'] += untranslated
+        stats['choices'] += choices
         rows += file_rows
         if row:
             stats['files'] += 1
@@ -368,6 +427,8 @@ def main():
           f'{stats["leftover markup"]}; bug lines dropped: {stats["bug lines"]}; '
           f'untranslated English rows: {stats["untranslated English"]}; untranslated scripts '
           f'skipped: {stats["untranslated scripts skipped"]}', file=err)
+    print(f'choices: {stats["choices"]}, {stats["choice titles"]} with a title (untranslated, '
+          f'English left out: {stats["untranslated choices"]})', file=err)
     print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
           f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',

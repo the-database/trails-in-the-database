@@ -31,8 +31,13 @@ font) are dropped. Japanese Roo speech is a letter cipher, `<ext:12>` = a
 .. `<ext:37>` = z, rendered as the letters. Roo speech (a `<roo>` message in
 English, one with `<ext:..>` letters in Japanese) is drawn in the Roo font,
 which the player can't read, so the site sets it in that font (made by
-ys-roo-font.py) and shows the letters when it is clicked (ROO_HTML). Dialogue choices (Menu_Select),
-item messages and the system notices of SKIP_FILE_RE's scripts are left out.
+ys-roo-font.py) and shows the letters when it is clicked (ROO_HTML). A choice
+is Menu_Init, a Menu_Add(text, label) per answer (Menu_AddSpShop in the
+enhancement shop), then Menu_Select(title), which shows it; it is one row,
+spoken by CHOICE_NAME, its title (when it has one) then its answers
+(CHOICE_HTML), where Menu_Select is. The developers' menus (DEV_MENU_RE: the chapter select, the enemy
+spawner, the talk debug) are left out, as are item messages and the system
+notices of SKIP_FILE_RE's scripts.
 Place names exist only in the English program, so there are none.
 
 Window_Msg's face argument (-1 for none) picks the portrait: an animation
@@ -71,6 +76,15 @@ ITEM_CAST = range(157, 166)
 # System notices, not dialogue: the enhancement shop, clear data and unlocks,
 # save prompts, ability tutorials.
 SKIP_FILE_RE = re.compile(r'^(grow|clear_event|save|get_dash|get_2stepjump)')
+
+# Developers' menus: the test map's chapter and battle select (s_0100), the
+# enemy spawner (s_9010), a boss test (s_9113), the talk debug, an unused
+# early enhancement shop (s_hidden0) and an SP bonus switch (s_0000).
+DEV_MENU_RE = re.compile(r'^(s_0000|s_0100|s_9010|s_9113|s_hidden0)_|_talkdebug')
+MENU_SLOT = 'MENU'                  # the speaker slot of a choice's row
+CHOICE_NAME = ('Choice', '選択肢')    # a choice row's speaker, English and Japanese
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
 
 TAG_RE = re.compile(r'<[^>]*>')
 EXT_RE = re.compile(r'<ext:(\d+)>')
@@ -136,14 +150,40 @@ def protagonist_regions(code):
     return out
 
 
-def messages(path):
-    """Window_Msg calls as (offset, slot, name or None, text, face)."""
-    out = []
+def messages(path, menus=True):
+    """Window_Msg calls as (offset, slot, name or None, text, face), and
+    (with menus) each Menu_Select as (offset, MENU_SLOT, title or None, [answers], -1)."""
+    out, answers = [], []
     for offset, name, args in disassemble(path):
         if name == 'Window_Msg' and len(args) == 4 and isinstance(args[3], str):
             out.append((offset, args[0], args[2] if isinstance(args[2], str) else None, args[3],
                         args[1]))
+        elif name == 'Menu_Init':
+            answers = []
+        elif name in ('Menu_Add', 'Menu_AddSpShop') and args and isinstance(args[0], str):
+            answers.append(args[0])
+        elif name == 'Menu_Select':
+            if menus and answers:
+                title = args[0] if args and isinstance(args[0], str) else None
+                out.append((offset, MENU_SLOT, title, list(answers), -1))
+            answers = []
     return out
+
+
+def choice_lines(answers):
+    return [' '.join(lines) for lines in map(clean_lines, answers) if lines]
+
+
+def choice_html(answers, title=''):
+    """A choice's HTML: its title (when it has one), then its answers."""
+    head = CHOICE_TITLE_HTML.format(title) if title else ''
+    return CHOICE_HTML.format(head + ''.join(f'<div>{x}</div>' for x in answers))
+
+
+def choice_search(answers, title=''):
+    """A choice's search text: its title, then its answers, ' / ' between them."""
+    text = ' / '.join(answers)
+    return f'{title} {text}' if title else text
 
 
 def is_roo(text):
@@ -283,7 +323,8 @@ def main():
         seen_content.add(content)
         stem = en_path.stem
         fname = f'{en_path.parent.name}_{stem}'
-        en_m, jp_m = messages(en_path), messages(jp_path)
+        menus = not DEV_MENU_RE.search(fname)
+        en_m, jp_m = messages(en_path, menus), messages(jp_path, menus)
         regions = protagonist_regions(disassemble(jp_path))
         if [m[1] for m in en_m] == [m[1] for m in jp_m]:
             pairs = list(zip(en_m, jp_m))
@@ -295,7 +336,13 @@ def main():
             if e is None or j is None:
                 stats['unpaired'] += 1
                 continue
-            en_lines, jp_lines = clean_lines(e[3]), clean_lines(j[3])
+            choice = j[1] == MENU_SLOT
+            if choice:
+                en_lines, jp_lines = choice_lines(e[3]), choice_lines(j[3])
+                en_title = ' '.join(clean_lines(e[2])) if e[2] else ''
+                jp_title = ' '.join(clean_lines(j[2])) if j[2] else ''
+            else:
+                en_lines, jp_lines = clean_lines(e[3]), clean_lines(j[3])
             if not en_lines and not jp_lines:
                 continue
             offset, slot = j[0], j[1]
@@ -305,6 +352,16 @@ def main():
                 scene += 1
                 last_key = region_cast
             icon = ''
+            if choice:
+                row += 1
+                stats['choices'] += 1
+                stats['answers'] += len(en_lines)
+                stats['choice titles'] += bool(en_title or jp_title)
+                rows.append((GAME_ID, fname, scene, row, CHOICE_NAME[0],
+                             choice_search(en_lines, en_title), choice_html(en_lines, en_title),
+                             CHOICE_NAME[1], choice_search(jp_lines, jp_title),
+                             choice_html(jp_lines, jp_title), '', ''))
+                continue
             if slot == NARRATION_SLOT and e[2] is None:
                 eng = jpn = ''
             else:
@@ -346,6 +403,8 @@ def main():
     print(f'rows with no English: {stats["no English"]}; with no Japanese: '
           f'{stats["no Japanese"]}; unpaired: {stats["unpaired"]}; with leftover markup: '
           f'{stats["leftover markup"]}', file=err)
+    print(f'choices: {stats["choices"]} ({stats["answers"]} answers, {stats["choice titles"]} '
+          f'with a title)', file=err)
     print(f'rows with a portrait: {stats["portraits"]}; faces with no image: '
           f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
