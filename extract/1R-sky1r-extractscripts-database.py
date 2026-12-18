@@ -20,8 +20,14 @@ active_voice_exchanges.
 
 Menus: `menu_create(id, ...)`, then `menu_additem(id, "answer", value)` per
 answer (some inside if-branches), then `menu_open(id, ...)` shows it. Each
-menu is one row where it is opened, speaker Choice / 選択肢, its answers
-listed (CHOICE_HTML); the menus carry no title. A `menu_open` with no
+menu is one row, speaker Choice / 選択肢, its answers listed (CHOICE_HTML);
+the menus carry no title. The row goes where the menu is opened, except for
+selector functions: a function that opens a menu and hands the pick to its
+caller to branch on (it has no dialogue of its own, or it stores the pick
+with set_global_work / returns it), e.g. EV_00_26_03_SELECT_00. A selector's
+rows (its menu and any prompt lines it shows, such as a quiz question) go,
+in their own order, where the first other function in the file calls it,
+in that function's scene, so they sit above the branches. A `menu_open` with no
 `menu_create` since the last one reopens the same menu and adds no row.
 An answer added in several branches (an elevator's floors, each also
 with a ★ variant for the current floor, keep the ★ one apart) is listed
@@ -117,6 +123,8 @@ MENU = 'MENU'
 CHOICE_NAMES = ('Choice', '選択肢')
 CHOICE_HTML = '<div class="choices">{}</div>'
 DEBUG_MENU_SCENE_RE = re.compile(r'^TKFront$|Trial\d{8}$')
+# A selector hands its menu's pick to the caller.
+SELECTOR_RESULT_RE = re.compile(r'set_global_work\(\s*\d+\s*,\s*var\d+\s*\)|\breturn var\d+;')
 
 
 def _find_balanced(s, open_paren_idx):
@@ -213,9 +221,29 @@ def parse_script(path):
             continue
         events.append((m.start(), 'menu_' + m.group(1), src[m.start():end]))
 
+    # Selector functions: open a menu, hand the pick to the caller (no
+    # dialogue of their own, or the pick stored with set_global_work /
+    # returned), and are called from another function in this file. Their
+    # rows move, in order, to the first such call.
+    fns = [(m.start(), m.group(1)) for m in FN_HEADER_RE.finditer(src)]
+    selectors = {}
+    for i, (start, name) in enumerate(fns):
+        end = fns[i + 1][0] if i + 1 < len(fns) else len(src)
+        body = src[start:end]
+        if 'menu_open' not in body or (DIALOGUE_CALL_RE.search(body)
+                                       and not SELECTOR_RESULT_RE.search(body)):
+            continue
+        for m in re.finditer(r'\b%s\s*\(' % re.escape(name), src):
+            if not start <= m.start() < end:
+                selectors[name] = m.start()
+                events.append((m.start(), 'call', name))
+                break
+
     events.sort(key=lambda e: e[0])
 
     dialogues = []
+    moved = {}          # selector name -> its rows (scene filled in at the call)
+    fn_name = None
     scene_idx = -1
     latched = {}
     menus = {}          # menu id -> answers added since its menu_create
@@ -223,12 +251,16 @@ def parse_script(path):
 
     for _pos, kind, payload in events:
         if kind == 'fn':
+            fn_name = payload
             scene_idx += 1
             latched = {}
             menus = {}
             debug_scene = bool(DEBUG_MENU_SCENE_RE.search(payload))
             continue
         if scene_idx < 0:
+            continue
+        if kind == 'call':
+            (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(('CALL', payload, scene_idx))
             continue
         args = _parse_call_args(payload)
         if args is None:
@@ -260,7 +292,8 @@ def parse_script(path):
             elif kind == 'menu_open':
                 answers = menus.pop(menu_id, None)
                 if answers and not debug_scene:
-                    dialogues.append((scene_idx, MENU, answers, None, ''))
+                    row = (scene_idx, MENU, answers, None, '')
+                    (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(row)
             continue
 
         if kind == 'dialogue':
@@ -268,9 +301,26 @@ def parse_script(path):
             if decoded:
                 chr_id, lines, voice_id = decoded
                 override = latched.get(chr_id, '')
-                dialogues.append((scene_idx, chr_id, lines, voice_id, override))
+                row = (scene_idx, chr_id, lines, voice_id, override)
+                (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(row)
 
-    return dialogues
+    def expand(name, scene, seen):
+        # A selector's rows, in its caller's scene; a selector it calls
+        # itself is expanded in place.
+        for d in moved.get(name, []):
+            if d[0] == 'CALL':
+                if d[1] not in seen:
+                    yield from expand(d[1], scene, seen | {d[1]})
+            else:
+                yield (scene,) + d[1:]
+
+    out = []
+    for d in dialogues:
+        if d[0] == 'CALL':
+            out.extend(expand(d[1], d[2], frozenset([d[1]])))
+        else:
+            out.append(d)
+    return out
 
 
 def _decode_dialogue(args):
