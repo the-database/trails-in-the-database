@@ -20,16 +20,21 @@ the current pick with ★) become one row. One-answer menus are kept: they are
 real (document viewers walk through a text one section at a time). Left out:
 menus the English patch leaves in Japanese (developer
 menus) except plain Yes/No ones, which are kept without English, and menus of
-◇ answers (developer flag setters).
+◇ answers (developer flag setters) or ◆ answers (developer battle-result
+overrides).
 
 Input: the live rows for one game as `copy (select * from script where
 game_id = N order by fname, row) to stdout` output. Output: SQL that replaces
-the game's rows.
+the game's rows, with the English HTML cleaned by strip_trailers().
 
-usage: sky-evo-add-choices.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR OUT.sql
+JP_MSG_DIR / EN_MSG_DIR are the Vita msg/ folders (*.mbin) of the same
+archives, Japanese and English-patched (see strip_trailers).
+
+usage: sky-evo-add-choices.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR JP_MSG_DIR EN_MSG_DIR OUT.sql
        [--exclude NAME ...]   (file names, prefix match, e.g. t0001)
 """
 import collections
+import difflib
 import glob
 import html
 import os
@@ -70,6 +75,208 @@ def read_live(path):
             r = dict(zip(COLS, vals[:len(COLS)]))
             rows[r['fname']].append(r)
     return rows
+
+
+# ---------------------------------------------------------------- trailers
+#
+# The old extractors (1-skyfc, 2-skysc, 3-sky3rd) cut each message out of the
+# Vita msg/<fname>.mbin from its offset to the next message's (getpointers +
+# getsplitbodybytes there), so every message but a file's last one ends with
+# the next one's 3-byte header: \x00 and the u16 id of the character who says
+# it. Their HTML cleanup turned \x01 into <br/> and dropped only \x00-\x09 and
+# \xfe-\xff, so the rest of those bytes stayed at the end of the English HTML
+# (inside the last page's </a> when it has a voice link): a control character
+# for NPC slots 0x0a-0x1f, a stray letter, digit or sign for slots 0x20 and up,
+# and <br/> or <br/><br/> for party members (0x101...). Their SQL writer then
+# wrote \x1a as \Z, and \r reached the database as \n.
+#
+# strip_trailers() cuts each message out the same way, finds the row's message
+# by its Japanese text, and removes exactly those characters, only where the
+# English HTML ends with the message's last page in the English-patched .mbin
+# followed by them: so nothing else is touched and it changes nothing on rows
+# already cleaned. It also removes the control characters item codes left in
+# the HTML (ITEM_CODE_RE); the item names stay missing.
+
+def mbin_messages(path):
+    """The old extractors' message slices of a .mbin; None if they could not read it."""
+    b = open(path, 'rb').read()
+    ptrs, o = [], 0
+    while True:
+        if o + 5 > len(b):
+            return None
+        length, cmd = struct.unpack_from('<i', b, o)[0], b[o + 4]
+        o += 8
+        ptrs.append(length)
+        if cmd == 0:
+            break
+    body = b[ptrs[0] * 8 + 7:]
+    return [body[ptrs[i]:ptrs[i + 1] if i < len(ptrs) - 1 else None] for i in range(1, len(ptrs))]
+
+
+def html_bytes(b):
+    return re.sub(rb'#\d+[A-Z]|[\x00-\x09\xfe-\xff]', b'', b.replace(b'\x01', b'<br/>'))
+
+
+def as_live(b):
+    return b.decode('cp932').replace('\r', '\n').replace('\x1a', '\\Z')
+
+
+KEY_DROP_RE = re.compile('[^\u3040-\u30ff\u4e00-\u9fff\uff10-\uff19\uff21-\uff3a\uff41-\uff5a0-9A-Za-z]')
+
+
+def message_key(m):
+    t = m[:m.find(b'\x02\x00') + 1] if b'\x02\x00' in m else m
+    t = re.sub(rb'#\d*R[^#]*#', b'', t)  # ruby
+    t = re.sub(rb'#\d+[A-Za-z]|\x1f..', b'', t, flags=re.S)  # codes, items
+    return KEY_DROP_RE.sub('', t.decode('cp932', 'ignore'))
+
+
+def row_key(jpn_html):
+    h = re.sub(r'<rt>.*?</rt>', '', jpn_html or '')
+    h = html.unescape(re.sub(r'<[^>]+>', '', h))
+    h = re.sub(r'item\(0x[0-9a-fA-F]+\)(?:<?br/>)?', '', h)
+    return KEY_DROP_RE.sub('', h)
+
+
+def match_messages(rows, msgs):
+    """Row index -> message index, in order, by Japanese text. Runs of 3+
+    rows equal to messages anchor it; the rows between are aligned to the
+    messages between by the best-scoring order-keeping pairing (equal text,
+    else a message that ends with the row's text: NpcTalk messages start with
+    the speaker's name)."""
+    a = [row_key(r['jpn_html_text']) for r in rows]
+    b = [message_key(m) for m in msgs]
+    # an NpcTalk message's text without the speaker's name before it
+    said = [message_key(re.sub(rb'^[^\x00-\x1f#][^\x00]*\x00(?=#)', b'', m)) for m in msgs]
+
+    def score(x, j):
+        if x == b[j] or x == said[j]:
+            return 3 if x else 1
+        if x and (b[j].endswith(x) or (len(x) >= 4 and x in b[j])):
+            return 2
+        return 0
+
+    out = {}
+    blocks = [(i, j, n) for i, j, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+              if n >= 3 or n == 0]
+    pi = pj = 0
+    for i0, j0, n in blocks:
+        # best pairing of a[pi:i0] with b[pj:j0]
+        rr, cc = range(pi, i0), range(pj, j0)
+        best = [[0] * (len(cc) + 1) for _ in range(len(rr) + 1)]
+        for x in range(len(rr) - 1, -1, -1):
+            for y in range(len(cc) - 1, -1, -1):
+                sc = score(a[rr[x]], cc[y])
+                best[x][y] = max(best[x + 1][y], best[x][y + 1], best[x + 1][y + 1] + sc if sc else 0)
+        x = y = 0
+        while x < len(rr) and y < len(cc):
+            sc = score(a[rr[x]], cc[y])
+            if sc and best[x][y] == best[x + 1][y + 1] + sc:
+                out[rr[x]] = cc[y]
+                x += 1
+                y += 1
+            elif best[x][y] == best[x + 1][y]:
+                x += 1
+            else:
+                y += 1
+        out.update((i0 + k, j0 + k) for k in range(n))
+        pi, pj = i0 + n, j0 + n
+    return out, b, said
+
+
+def trailer_cut(eng_html, jp_msg, en_msg, last, same_text):
+    """(residue, cut HTML, how) if eng_html ends with the residue of jp_msg's
+    trailer right after en_msg's last page. Where the database's English
+    differs from the patch's: also if the residue starts with a character no
+    text has (a control character or \\Z), or if the row's Japanese is the
+    message's (same_text); then only if the HTML doesn't already end with the
+    patch's page and the cut HTML doesn't end with the residue too, so that a
+    second run changes nothing. Else None."""
+    if last:
+        return None
+    try:
+        res = as_live(html_bytes(jp_msg[-3:]))
+        page = en_msg[:-3].split(b'\x02\x03')[-1] if en_msg else b''
+        # an NpcTalk message starts with the speaker's name and a \x00
+        pages = [as_live(html_bytes(p)) for p in (page, re.split(rb'(?<![\x00-\x1f])\x00', page)[-1])]
+    except UnicodeDecodeError:
+        return None
+    if not res:
+        return None
+    close = '</a>' if eng_html.endswith('</a>') else ''
+    t = eng_html[:len(eng_html) - len(close)]
+    if not t.endswith(res):
+        return None
+    cut = t[:-len(res)] + close
+    if any(p and t.endswith(p + res) for p in pages):
+        return res, cut, 'after the patch text'
+    if any(p and t.endswith(p) for p in pages) or t[:-len(res)].endswith(res):
+        return None  # already clean, or can't tell
+    if re.match(r'[\x0a-\x1f]|\\Z', res):
+        return res, cut, 'control character'
+    if same_text:
+        return res, cut, 'same Japanese text'
+    return None
+
+
+# An item code is \x1f and the u16 item id; the cleanup left the \x1f and an id
+# byte of 0x0a-0x1f (SC's "Received \x1f\x17." is item 0x417). Printable id
+# bytes and <br/> are left alone: they can't be told from text.
+ITEM_CODE_RE = re.compile('\x1f[\x0a-\x1f]?')
+
+
+def strip_trailers(fname, rows, jp_msg_dir, en_msg_dir, stats, changes=None):
+    """Clean eng_html_text of one file's rows in place (see above)."""
+    jp_path = os.path.join(jp_msg_dir, fname + '.mbin')
+    jp = mbin_messages(jp_path) if os.path.exists(jp_path) else None
+    en = None
+    # the 3rd's English patch ships r1204_pc's messages as r1204
+    for name in (fname, fname[:-3] if fname.endswith('_pc') else None):
+        en_path = os.path.join(en_msg_dir, '%s.mbin' % name)
+        if name and os.path.exists(en_path):
+            en = mbin_messages(en_path)
+            if jp and en and len(en) == len(jp):
+                break
+    plain = [r for r in rows if r['jpn_chr_name'] != CHOICE_NAMES[1]]
+    if not jp:
+        stats['trailers: rows in files without a readable .mbin'] += len(plain)
+        jp, en = [], None
+    if jp and (not en or len(en) != len(jp)):
+        stats['trailers: rows in files without the English .mbin (control characters only)'] += len(plain)
+        en = None
+    match, keys, said = match_messages(plain, jp)
+    stats['trailers: rows'] += len(plain)
+    stats['trailers: rows matched to a message'] += len(match)
+    for i, r in enumerate(plain):
+        if i not in match or not r['eng_html_text']:
+            if r['eng_html_text'] and ITEM_CODE_RE.search(r['eng_html_text']):
+                r['eng_html_text'] = ITEM_CODE_RE.sub('', r['eng_html_text'])
+                stats['trailers: rows with item-code control characters only'] += 1
+            continue
+        j = match[i]
+        rk = row_key(r['jpn_html_text'])
+        same = lambda k: bool(rk) and rk in (keys[k], said[k])
+        hit = trailer_cut(r['eng_html_text'], jp[j], en and en[j], j == len(jp) - 1, same(j))
+        if hit is None:
+            # a line repeated nearby can be matched to the wrong copy
+            near = [k for k in range(max(0, j - 3), min(len(jp), j + 4)) if k != j and keys[k] == keys[j]]
+            hits = [(k, h) for k in near
+                    for h in [trailer_cut(r['eng_html_text'], jp[k], en and en[k], k == len(jp) - 1, same(k))]
+                    if h is not None]
+            if hits and len({h[:2] for _, h in hits}) == 1:
+                j, hit = hits[0]
+                stats['trailers: matched to a neighbouring copy of the line'] += 1
+        new = r['eng_html_text']
+        if hit is not None:
+            new = hit[1]
+            stats['trailers: rows stripped (%s)' % hit[2]] += 1
+        new = ITEM_CODE_RE.sub('', new)
+        if new != r['eng_html_text']:
+            if hit is None:
+                stats['trailers: rows with item-code control characters only'] += 1
+            if changes is not None:
+                changes.append((fname, r, r['eng_html_text'], new, j, hit))
+            r['eng_html_text'] = new
 
 
 def functions(b):
@@ -173,6 +380,14 @@ JAPANESE_RE = re.compile('[\u3040-\u30ff\u4e00-\u9fff]')
 YES_NO = {'【はい】', '【いいえ】', 'はい', 'いいえ'}
 
 
+def is_debug_menu(answers):
+    """Japanese answers marked ◇ (flags set to skip ahead) or ◆ (a battle
+    taken as won or lost, e.g. SC c5317's 「◆勝った事にする」（使用セズ）, "DO NOT
+    USE"): developer menus. The ◆ ones only show with a debug flag on (SC
+    0x200 bit 1, the 3rd 0x4A0 bit 3) that no scenario sets."""
+    return any(a.strip('\u3000 【').startswith(('◇', '◆')) for a in answers)
+
+
 def clean(a):
     """Drop the mark for the current pick (★, * in English) and the padding
     that lines the answers up."""
@@ -217,10 +432,12 @@ def main(argv):
         i = argv.index('--exclude')
         exclude = argv[i + 1:]
         argv = argv[:i]
-    game, live_path, jp_dir, en_dir, out_path = argv
+    game, live_path, jp_dir, en_dir, jp_msg_dir, en_msg_dir, out_path = argv
     live = read_live(live_path)
     has_scenes = any(r['scene'] is not None for rows in live.values() for r in rows)
     stats = collections.Counter()
+    for fname, rows in live.items():
+        strip_trailers(fname, rows, jp_msg_dir, en_msg_dir, stats)
     report = []
     out_rows = []
     names = sorted(set(live) | {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(jp_dir, '*.bin'))})
@@ -242,7 +459,7 @@ def main(argv):
         if not rows and not jm:
             continue
         # Developer menus: ones the English patch left in Japanese, and ones
-        # whose answers are marked ◇ (flag setters for skipping ahead).
+        # whose answers are marked ◇ or ◆ (see is_debug_menu).
         # A plain Yes/No the patch missed is kept, with no English.
         dev = [k for k, (_, a) in enumerate(em) if any(JAPANESE_RE.search(x) for x in a)
                and not set(norm(a)) <= YES_NO]
@@ -251,7 +468,7 @@ def main(argv):
                 report.append('kept %s with no English (patch leaves it untranslated): %s' % (fname, ' / '.join(a)))
                 stats['untranslated Yes/No menus kept without English'] += 1
                 em[k] = (p, None)
-        dev += [k for k, (_, a) in enumerate(jm) if k not in dev and any(x.strip('\u3000 【').startswith('◇') for x in a)]
+        dev += [k for k, (_, a) in enumerate(jm) if k not in dev and is_debug_menu(a)]
         if dev and len(jm) == len(em):
             for k in dev:
                 report.append('left out %s (developer menu): %s | %s' % (fname, ' / '.join(jm[k][1]), ' / '.join(em[k][1])))

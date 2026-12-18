@@ -31,7 +31,8 @@ scenarios don't decompile (FC t0031, t0032); their menus stay untagged.
     scenario tables (NPCs, triggers, entry points), is followed.
   * A talk op reached by some but not all of the answers is tagged with them,
     unless the menu's function also reaches it from its start without going
-    through the menu. Menus with ◆/◇ (debug) answers get no tags.
+    through the menu. Menus with ◆/◇ (debug) answers are dropped (see
+    is_debug_menu in sky-evo-add-choices.py).
     Talk ops are matched to rows by their Japanese text, in order (rows sorted
     by where their text sits in the .bin); a talk op tagged by two different
     menus, or whose text is shared with another line that gets a different
@@ -43,10 +44,14 @@ Input: the live rows for one game as `copy (select id, game_id, fname, scene,
 row, eng_chr_name, eng_search_text, eng_html_text, jpn_chr_name,
 jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html from
 script where game_id = N order by fname, row) to stdout` output. Output: SQL
-that replaces the game's rows, unchanged apart from the branch columns (and,
-in SC, without the 30 never-shown 「◆セリフ無し。」 placeholder rows).
+that replaces the game's rows, unchanged apart from the branch columns, the
+English HTML cleanup of sky-evo-add-choices.py's strip_trailers() (which
+needs the Vita msg/ folders, JP_MSG_DIR and EN_MSG_DIR), and without the Choice
+rows of debug menus (and, in SC, the 30 never-shown 「◆セリフ無し。」
+placeholder rows).
 
-usage: sky-evo-add-branches.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR DECOMPILED_DIR OUT.sql
+usage: sky-evo-add-branches.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR JP_MSG_DIR EN_MSG_DIR
+       DECOMPILED_DIR OUT.sql
        [--exclude NAME ...]   (the same exclusions given to sky-evo-add-choices.py)
 """
 import ast
@@ -402,7 +407,7 @@ def rebuild_groups(fname, rows, jb, eb, exclude, has_scenes):
     for k, (p, a) in enumerate(em):
         if k not in dev and any(ch.JAPANESE_RE.search(x) for x in a):
             em[k] = (p, None)
-    dev += [k for k, (_, a) in enumerate(jm) if k not in dev and any(x.strip('\u3000 【').startswith('◇') for x in a)]
+    dev += [k for k, (_, a) in enumerate(jm) if k not in dev and ch.is_debug_menu(a)]
     if dev and len(jm) == len(em):
         jm = [m for k, m in enumerate(jm) if k not in dev]
         em = [m for k, m in enumerate(em) if k not in dev]
@@ -471,15 +476,27 @@ def main(argv):
     if '--exclude' in argv:
         i = argv.index('--exclude')
         exclude, argv = argv[i + 1:], argv[:i]
-    game, live_path, jp_dir, en_dir, decomp_dir, out_path = argv
+    game, live_path, jp_dir, en_dir, jp_msg_dir, en_msg_dir, decomp_dir, out_path = argv
     live = ch.read_live(live_path)
     has_scenes = any(r['scene'] is not None for rows in live.values() for r in rows)
     g = Game(decomp_dir)
     stats = collections.Counter()
+    for fname, rows in live.items():
+        ch.strip_trailers(fname, rows, jp_msg_dir, en_msg_dir, stats)
     report = []
     out_rows = []
     for fname in sorted(live):
         rows = [dict(r) for r in live[fname]]
+        # Choice rows of developer menus, which sky-evo-add-choices.py leaves
+        # out since it also drops ◆ menus. The file's later rows move up.
+        debug = [r for r in rows if is_choice(r) and
+                 ch.is_debug_menu([ch.html.unescape(a) for a in answers_of(r['jpn_html_text'])])]
+        if debug:
+            report.append('%s: dropped debug menu rows %s' % (fname, ', '.join(r['row'] for r in debug)))
+            stats['debug menu rows dropped'] += len(debug)
+            rows = [r for r in rows if all(r is not d for d in debug)]
+            for k, r in enumerate(rows):
+                r['row'] = str(k + 1)
         for r in rows:
             r['branch_key'] = r['eng_branch_text'] = r['jpn_branch_text'] = None
         out_rows += rows
@@ -548,10 +565,6 @@ def main(argv):
             if None in stmts:
                 report.append('%s row %s: menu not found in the decompile' % (fname, crow['row']))
                 stats['menus not found in the decompile'] += 1
-                continue
-            ja = answers_of(crow['jpn_html_text'])
-            if any(ch.html.unescape(a).lstrip('\u3000 【').startswith(('◆', '◇')) for a in ja):
-                stats['debug menus (untagged)'] += 1
                 continue
             # talk ops the menu's function reaches without the menu
             entries = set()
