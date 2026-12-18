@@ -22,9 +22,13 @@ unpacking. Under `lang/ja/` and `lang/en/`:
 Dialogue is opcode 0x8040 (speaker handle, three lines) and 0x8041 (floating
 text: voices in Adol's head, inscriptions; three ints, then ten lines).
 0x803f sets the name shown for the lines that follow ('' restores the
-speaker's own name, ' ' shows none). A choice is a run of 0x8036 (number,
-text), one per answer, shown by 0x8037; it is one row, its speaker Choice /
-選択肢 (so all of them can be listed) and its answers listed (CHOICE_HTML). The party's handles aren't in any
+speaker's own name, ' ' shows none). A choice is 0x8035 (a new menu), 0x8036
+(number, text) per answer, some inside if/else blocks, and 0x8037, which
+shows it; it is one row there, its speaker Choice / 選択肢 (so all of them
+can be listed) and its answers listed (CHOICE_HTML). A 0x8035 while a menu
+is still unshown (an if block clearing it) keeps that menu's answers.
+Celceta has no yes/no prompt opcode: a menu's question is the box before
+it. The party's handles aren't in any
 map file, so their names are in PARTY. `UNDEF` is narration.
 
 A box with a portrait opens with a face code, `#<face>F` (the same in both
@@ -54,6 +58,7 @@ ENC = 'cp932'
 SKIP_FILES = {'test'}
 
 OP_TALK, OP_FLOAT, OP_SET_NAME, OP_CHOICE = 0x8040, 0x8041, 0x803f, 0x8036
+OP_MENU, OP_SHOW_MENU = 0x8035, 0x8037
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR = 0x82dd, 0x82de, 0x82df, 0x82e0
 
 CHOICE = 'CHOICE'               # the speaker code of a choice's row
@@ -170,15 +175,19 @@ def parse_script(path):
     out = []
     for scene, (_name, off, size) in enumerate(functions(data)):
         override = None
-        answers = []
+        answers = None          # the open menu's answers, until it shows
         for op, args in commands(data, off, size):
-            if op == OP_CHOICE:
-                answers += [clean_line(a) for a in args if isinstance(a, str)]
-                continue
-            if answers:
-                out.append((scene, CHOICE, [x for x in answers if x], None, None))
-                answers = []
-            if op == OP_SET_NAME and args and isinstance(args[0], str):
+            if op == OP_MENU:
+                if answers is None:
+                    answers = []
+            elif op == OP_CHOICE:
+                answers = (answers or []) + [
+                    ' '.join(clean_line(x) for x in mark_roo([a])) for a in args if isinstance(a, str)]
+            elif op == OP_SHOW_MENU:
+                if answers and any(answers):
+                    out.append((scene, CHOICE, [x for x in answers if x], None, None))
+                answers = None
+            elif op == OP_SET_NAME and args and isinstance(args[0], str):
                 name = args[0]
                 override = None if name == '' else name.strip(' \u3000')
             elif op == OP_TALK and args:
@@ -190,8 +199,6 @@ def parse_script(path):
             elif op == OP_FLOAT:
                 lines = [clean_line(a) for a in mark_roo([a for a in args if isinstance(a, str)])]
                 out.append((scene, 'UNDEF', [x for x in lines if x], None, None))
-        if answers:
-            out.append((scene, CHOICE, [x for x in answers if x], None, None))
     return out
 
 
@@ -280,10 +287,10 @@ def join_search(lines, words):
 
 
 def render(lines, html, words=None, choice=False):
-    if html and choice:
-        return CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in lines))
-    if not html and choice:
-        return ' / '.join(lines)
+    if choice:
+        answers = [render([x], html) for x in lines]
+        return (CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in answers)) if html
+                else ' / '.join(answers))
     if html:
         text = '<br/>'.join(lines)
         text = RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', text)
