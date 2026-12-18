@@ -11,6 +11,10 @@ CS3 uses the ED83 engine. Portrait icons follow a different naming
 scheme from CS4: `avf{chrId * 10:04d}.webp` rather than CS4's
 `avfc<face_texture_suffix>.webp`.
 
+Each choice menu the game shows (answers, shops, talk menus) is one
+row, speaker Choice / 選択肢, at its place in the scene; see
+CHOICE_NAMES. Developer menus are left out.
+
 Active voice (the party banter that plays on the field) comes from
 t_active.tbl and goes in as one more file, `active_voice`; see
 active_voice_exchanges.
@@ -46,6 +50,22 @@ ACTIVE_VOICE_TEST_GROUPS = 990
 # Template/system files whose dialogue is boilerplate. Empty for now —
 # add stems here if a known-bad template file is found polluting output.
 SKIP_STEMS = set()
+
+# Choice menus. Field/event menus: MenuCreate(<id>, ...), then
+# MenuAddItem(<id>, text, value) per answer, then MenuShow(<id>, ...);
+# MenuCmd(0x08, <id>, text, value, ...) adds a checkbox item, used by
+# developer menus. The talk menu NPCs open with (Talk / Shop / Leave)
+# is OP_75: sub-command 0 creates menu <id>, 1 adds (text, value), 4
+# shows it. Items under an If/else that share a value are alternatives
+# of one answer; the last one added stands. Each shown menu is one row,
+# speaker CHOICE_NAMES, answers listed.
+MENU_CALLS = ('MenuCreate', 'MenuAddItem', 'MenuCmd', 'MenuShow', 'OP_75')
+CHOICE_NAMES = ('Choice', '選択肢')
+# Developer menus left out: every menu in the test maps (a*) and the
+# debug file, and any menu in a function named *debug* or *_test*
+# (TK_test00, TK_CELINE_TEST; not EV_Contest).
+DEBUG_MENU_STEM_RE = re.compile(r'^(a\d|debug$)')
+DEBUG_MENU_FUNC_RE = re.compile(r'debug|(^|_)test', re.I)
 
 # Portrait sprites shipped at itp/8/{file}. Snapshot of
 # Ingert/data/cs3/png x4 (the re-extracted set). CS3 uses
@@ -268,12 +288,14 @@ def parse_script(path, chr_key_to_id):
     dialogues = []
     createchr_names = {}
     scene_idx = -1
+    stem = os.path.splitext(os.path.basename(path))[0]
     for node in tree.body:
         if not (isinstance(node, ast.FunctionDef) and _is_scena_code_decorated(node)):
             continue
         scene_idx += 1
         latched = {}       # chr_id -> name (persists until re-overwritten)
         pending_anon = ''  # OP_27 with 0xFFFF: consumed by next dialogue
+        menus = {}         # menu id -> {item value: text}
         for call in _iter_calls_in_order(node):
             if not isinstance(call.func, ast.Name):
                 continue
@@ -332,6 +354,20 @@ def parse_script(path, chr_key_to_id):
                     display = name_node.value
                     if display:
                         createchr_names.setdefault(char, display)
+            elif name in MENU_CALLS:
+                event = menu_event(name, call.args)
+                if event is None:
+                    continue
+                if event[0] == 'create':
+                    menus[event[1]] = {}
+                elif event[0] == 'show':
+                    items = menus.pop(event[1], None)
+                    if items and is_game_menu(stem, node.name):
+                        dialogues.append((scene_idx, None, list(items.values()), 'menu', '', None, []))
+                elif isinstance(event[2], str):
+                    items = menus.setdefault(event[1], {})
+                    items.pop(event[3], None)
+                    items[event[3]] = event[2]
 
     # Drop adjacent voiced duplicates: branching Jump/label structure
     # emits the same logical line N times across alternate branches (only
@@ -342,6 +378,9 @@ def parse_script(path, chr_key_to_id):
     prev_voiced = False
     for d in dialogues:
         scene, char, parts, dkind, override, voice, _segs = d
+        if dkind == 'menu':
+            deduped.append(d)
+            continue
         is_voiced = voice is not None
         if char is not None and parts and is_voiced:
             sig = (scene, char, tuple(parts), dkind)
@@ -585,6 +624,55 @@ def collect_files(*parts):
     }
 
 
+def menu_event(name, args):
+    """Read one MENU_CALLS call: ('create' | 'show', key), ('add', key,
+    text, value), or None for the sub-commands that don't matter here.
+    Keys keep the talk menu's ids apart from the other menus'."""
+    def arg(i):
+        if i < len(args) and isinstance(args[i], ast.Constant):
+            return args[i].value
+        return ('expr', ast.dump(args[i])) if i < len(args) else None
+    if name == 'OP_75':
+        sub, key = arg(0), ('talk', arg(1))
+        if sub == 0x00:
+            return ('create', key)
+        if sub == 0x04:
+            return ('show', key)
+        if sub == 0x01:
+            return ('add', key, arg(2), arg(3))
+        return None
+    if name == 'MenuCmd':
+        sub, key = arg(0), ('menu', arg(1))
+        if sub == 0x08:
+            return ('add', key, arg(2), arg(3))
+        if sub == 0x12:
+            return ('add', key, arg(2), arg(4))
+        return None
+    if name == 'MenuAddItem':
+        return ('add', ('menu', arg(0)), arg(1), arg(2))
+    return ('create' if name == 'MenuCreate' else 'show', ('menu', arg(0)))
+
+
+def is_game_menu(stem, func):
+    """False for the developer menus left out (DEBUG_MENU_*_RE)."""
+    return not (DEBUG_MENU_STEM_RE.match(stem) or DEBUG_MENU_FUNC_RE.search(func))
+
+
+def choice_answers(items, newline):
+    return [t for t in (clean_text([x], newline) for x in items) if t]
+
+
+def choice_search(items):
+    return ' / '.join(choice_answers(items, ' '))
+
+
+def choice_html(items):
+    answers = choice_answers(items, '<br/>')
+    if not answers:
+        return ''
+    return '<div class="choices">' + ''.join(f'<div>{x}</div>' for x in answers) + '</div>'
+
+
 def sql_escape(s):
     return s.replace('\\', '\\\\').replace("'", "''").replace('\x1a', '\\Z')
 
@@ -673,6 +761,41 @@ def align_scenes(en_d, jp_d):
     for scene in sorted(set(en_by) | set(jp_by)):
         aligned.extend(_lcs_pairs(en_by.get(scene, []), jp_by.get(scene, [])))
     return aligned
+
+
+def align_with_menus(en_d, jp_d):
+    """align_scenes, with choice menus kept out of the dialogue LCS so
+    they can't change how the talk rows pair up. Menus are paired among
+    themselves, then each goes back in after the row it followed (its
+    EN position, else its JP one)."""
+    menu = lambda d: d[3] == 'menu'
+    pairs = align_scenes([d for d in en_d if not menu(d)], [d for d in jp_d if not menu(d)])
+    menu_pairs = align_scenes([d for d in en_d if menu(d)], [d for d in jp_d if menu(d)])
+    anchor = {}
+    for ds in (en_d, jp_d):
+        prev, scene = None, None
+        for d in ds:
+            if d[0] != scene:
+                prev, scene = ('start', d[0]), d[0]
+            if menu(d):
+                anchor[id(d)] = prev
+            else:
+                prev = id(d)
+    after = {}
+    for mp in menu_pairs:
+        after.setdefault(anchor[id(mp[0] or mp[1])], []).append(mp)
+    out = []
+    for p in pairs:
+        scene = (p[0] or p[1])[0]
+        out.extend(after.pop(('start', scene), []))
+        out.append(p)
+        for d in p:
+            if d is not None:
+                out.extend(after.pop(id(d), []))
+    for rest in after.values():
+        out.extend(rest)
+    out.sort(key=lambda p: (p[0] or p[1])[0])  # stable: only places menu-only scenes
+    return out
 
 
 def load_active_voice(db_path):
@@ -842,13 +965,27 @@ def main():
             jp_d, _ = get(jp_map.get(stem))
             talk_fb = talk_fallback(stem) if kind == 'talk' else None
 
-            pairs = align_scenes(en_d, jp_d)
+            pairs = align_with_menus(en_d, jp_d)
             unpaired = sum(1 for e, j in pairs if e is None or j is None)
             if unpaired:
                 print(f'WARN {kind}/{stem}: {unpaired} unpaired rows '
                       f'(EN={len(en_d)} JP={len(jp_d)})', file=sys.stderr)
 
             for en_t, jp_t in pairs:
+                if (en_t or jp_t)[3] == 'menu':
+                    scene = (jp_t or en_t)[0]
+                    rows.append([
+                        str(GAME_ID), stem, str(scene), str(rownum),
+                        CHOICE_NAMES[0],
+                        choice_search(en_t[2] if en_t else []),
+                        choice_html(en_t[2] if en_t else []),
+                        CHOICE_NAMES[1],
+                        choice_search(jp_t[2] if jp_t else []),
+                        choice_html(jp_t[2] if jp_t else []),
+                        '', '',
+                    ])
+                    rownum += 1
+                    continue
                 if en_t:
                     en_scene, en_char, en_parts, _en_kind, en_override, en_voice, en_segs = en_t
                 else:
