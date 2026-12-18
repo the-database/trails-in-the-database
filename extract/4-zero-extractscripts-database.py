@@ -28,7 +28,8 @@ SetChrName(name) latches a one-shot override for the current function.
 Menus are rows too: see MENU_OP.
 
 Output schema matches games 11-13: insert into script (...) with 12
-columns. op_name is populated with ChrTalk/NpcTalk/AnonymousTalk (the
+columns, plus branch_key / eng_branch_text / jpn_branch_text on dialogue
+that follows only some answers of a menu (see BRANCHES). op_name is populated with ChrTalk/NpcTalk/AnonymousTalk (the
 old game-4 script's behavior). pc_icon_html uses the old-script format
 (<img class="itp-xb" src="itp/4/ka{NNNNN}.webp"/>); voice wraps use the
 newer-script .opus format.
@@ -202,6 +203,12 @@ def parse_scena(path):
     npcs = []
     dialogues = []
     calls = []          # (fn_idx, callee scena, callee fn)
+    # For choice branches (see BRANCHES): the main body's statements, the
+    # statement each dialogue came from, and each menu's statements.
+    stmts = []
+    dlg_stmt = []
+    menu_info = {}      # dialogue index -> {'show': i, 'start': i, 'adds': [(i, text)] or None}
+    built_start = None
 
     fn_idx = -1
     talk_actor = None
@@ -210,7 +217,10 @@ def parse_scena(path):
     menu_title = None
     built = None        # answers of a MenuCmd menu being built
 
-    for stmt in main_fn.body:
+    for si, stmt in enumerate(main_fn.body):
+        stmts.append(stmt)
+        while len(dlg_stmt) < len(dialogues):
+            dlg_stmt.append(si - 1)
         if isinstance(stmt, ast.FunctionDef):
             # EDDecompiler emits two kinds of FunctionDef at this level:
             # `Function_N_XXXX` (real source scenes) and `lambda_XXXX`
@@ -228,6 +238,7 @@ def parse_scena(path):
                 latched_name = ''
                 menu_title = None
                 built = None
+                built_start = None
             continue
 
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
@@ -277,6 +288,7 @@ def parse_scena(path):
         if name == 'Menu' and len(call.args) >= 5:
             answers = _string_lines(call.args[4])
             if answers is not None and menus_ok:
+                menu_info[len(dialogues)] = {'show': si, 'start': si, 'adds': None}
                 dialogues.append((fn_idx, MENU_OP, MENU_ID, menu_title,
                                   [a.strip(' \u3000\x01') for a in answers], None, ''))
             menu_title = None
@@ -286,14 +298,21 @@ def parse_scena(path):
             args = [_const_value(a) for a in call.args]
             if args[0] == 0:
                 built = []
+                built_start = (si, args[1] if len(args) > 1 else None, [])
             elif args[0] == 1 and built is not None and len(args) > 2 and isinstance(args[2], str):
                 text = args[2].strip(' \u3000\x01').lstrip('★').strip(' \u3000')
                 if text not in built:
                     built.append(text)
+                if built_start is not None:
+                    built_start[2].append((si, args[1], text))
             elif args[0] == 2 and built is not None:
                 if menus_ok and built:
+                    if built_start is not None:
+                        menu_info[len(dialogues)] = {'show': si, 'start': built_start[0], 'id': built_start[1],
+                                                     'adds': built_start[2]}
                     dialogues.append((fn_idx, MENU_OP, MENU_ID, menu_title, built, None, ''))
                 built = None
+                built_start = None
                 menu_title = None
             continue
 
@@ -323,6 +342,8 @@ def parse_scena(path):
                                   talk_actor, latched_name))
                 menu_title = None
 
+    while len(dlg_stmt) < len(dialogues):
+        dlg_stmt.append(len(main_fn.body) - 1)
     addressed = {char_id for (_fn, _op, char_id, _ni, _ln, _ta, _l) in dialogues
                  if isinstance(char_id, int)}
     chr_id_faces = {}
@@ -335,7 +356,8 @@ def parse_scena(path):
         chr_id_faces.setdefault(char_id, set()).add(fc)
     return {'string_list': string_list, 'npcs': npcs, 'calls': calls,
             'addressed_chr_ids': addressed,
-            'chr_id_faces': chr_id_faces}, dialogues
+            'chr_id_faces': chr_id_faces,
+            'flow': {'stmts': stmts, 'dlg_stmt': dlg_stmt, 'menus': menu_info}}, dialogues
 
 
 def _decode_dialogue(op_name, args):
@@ -883,6 +905,389 @@ def build_face_to_known(parsed_files, jp_tname):
     return out
 
 
+# ---------------------------------------------------------------- branches
+# BRANCHES: dialogue that only some answers of a menu lead to gets
+# branch_key '<Choice row>:<answer indexes>' (0-based positions of the
+# answers in the Choice row, ascending) and those answers' labels joined by
+# ' / ' in eng_branch_text / jpn_branch_text. Everything else gets nulls.
+#
+#   * Each menu is followed once per answer, the answer's value going into
+#     the result register its MenuEnd(reg) names: a Jc (jumps when its
+#     condition is false) or Switch on EXPR_GET_RESULT of a known register
+#     takes only the edge for that answer, RunExpression(reg, ...) rewrites
+#     the register, and an op not known to leave the registers alone makes
+#     them unknown (then every edge is taken). A fixed Menu's answer value is
+#     its position in the list; a MenuCmd menu's is the position of the item
+#     among those added at run time (a ★ item and its plain twin, one of which
+#     is added, are the same answer).
+#   * The walk stops at Return / ExitThread / IdleLoop, at any other menu, at
+#     a jump back to or above the menu, and at the end of the function. A Call
+#     into a function that nothing else Calls, Events, starts as a thread or
+#     names in the scenario tables (NPC init/talk, actors, events, pre-init) is
+#     followed.
+#   * A talk op reached by some but not all answers is tagged with them,
+#     unless the menu's function also reaches it from its start without
+#     passing the menu. One reached by two menus gets no tag. A talk op in
+#     another file (a function of X_1 called only from the answer) gets the
+#     long key '<menu's file>/<Choice row>:<answer indexes>'.
+#   * EN and JP are tagged separately; a row keeps a tag only when both
+#     sides agree (rows with one side only take that side's), and only when
+#     it comes after its Choice row.
+
+BRANCH_STOP = ('Return', 'ExitThread', 'IdleLoop')
+# Ops seen between menus and the tests of their result that don't touch the
+# result registers. OP_50 / OP_D2 (byte, expression) store into other
+# variables, as RunExpression does into a result register.
+KEEPS_RESULT = {
+    'OP_50', 'OP_D2', 'MenuEnd', 'label', 'Jump', 'Jc', 'Switch', 'def', 'OP_60', 'OP_57', 'OP_5A', 'OP_0D',
+    'FadeToBright', 'FadeToDark', 'Sleep', 'Sound', 'CloseMessageWindow', 'SetMessageWindowPos',
+    'SetChrName', 'TalkBegin', 'TalkEnd', 'EventBegin', 'SetScenarioFlags', 'ClearScenarioFlags',
+    'SetMapFlags', 'ClearMapFlags', 'TurnDirection', 'WaitChrThread', 'OP_C9', 'OP_CA',
+} | set(DIALOGUE_OPS)
+EXPR_BINARY = {'EXPR_EQU': lambda a, b: int(a == b), 'EXPR_NEQ': lambda a, b: int(a != b),
+               'EXPR_LSS': lambda a, b: int(a < b), 'EXPR_GTR': lambda a, b: int(a > b),
+               'EXPR_LEQ': lambda a, b: int(a <= b), 'EXPR_GE': lambda a, b: int(a >= b)}
+BUILD_LIMIT = 64    # most items a MenuCmd menu is followed with
+
+
+def _expr_terms(node):
+    """(scpexpr(OP, args...), ...) -> [(OP, args...)]; None if not that shape."""
+    out = []
+    for e in (node.elts if isinstance(node, ast.Tuple) else [node]):
+        if not (isinstance(e, ast.Call) and _call_name(e) == 'scpexpr' and e.args):
+            return None
+        t = []
+        for a in e.args:
+            t.append(a.id if isinstance(a, ast.Name) else _const_value(a))
+        out.append(tuple(t))
+    return out
+
+
+def _reads_result(terms):
+    return terms is not None and any(t[0] == 'EXPR_GET_RESULT' for t in terms)
+
+
+def _evaluate(terms, regs):
+    """Value of an expression given the known result registers; None if
+    anything in it is unknown or unsupported."""
+    if terms is None:
+        return None
+    st = []
+    for t in terms:
+        op = t[0]
+        if op == 'EXPR_END':
+            break
+        if op == 'EXPR_STUB':
+            continue
+        if op == 'EXPR_PUSH_LONG' and isinstance(t[1], int):
+            st.append(t[1])
+        elif op == 'EXPR_GET_RESULT' and t[1] in regs:
+            st.append(regs[t[1]])
+        elif op in EXPR_BINARY and len(st) >= 2:
+            b, a = st.pop(), st.pop()
+            st.append(EXPR_BINARY[op](a, b))
+        elif op == 'EXPR_EQUZ' and st:
+            st.append(int(st.pop() == 0))
+        elif op == 'EXPR_NEG' and st:
+            st.append(-st.pop())
+        else:
+            return None
+    return st[0] if len(st) == 1 else None
+
+
+def _int_args(call):
+    return [_const_value(a) for a in call.args]
+
+
+class _Flow:
+    """One scena file's main() as a statement list with jump targets."""
+
+    def __init__(self, flow):
+        self.ops = []
+        for n in flow['stmts']:
+            if isinstance(n, ast.FunctionDef):
+                self.ops.append(('def', n))
+            elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):
+                self.ops.append((_call_name(n.value) or '?', n.value))
+            else:
+                self.ops.append(('?', n))
+        self.labels = {}
+        self.entry = {}         # function index -> its label statement
+        self.boundary = set()   # statements that open a function
+        self.include = []
+        for i, (op, c) in enumerate(self.ops):
+            if op == 'label' and c.args:
+                lab = _const_value(c.args[0])
+                self.labels[lab] = i
+                m = re.match(r'Function_(\d+)_[0-9A-Fa-f]+$', lab or '')
+                if m:
+                    self.entry[int(m.group(1))] = i
+                    self.boundary.add(i)
+            elif op == 'def' and c.name.startswith('Function_'):
+                self.boundary.add(i)
+            elif op == 'CreateScenaFile':
+                for a in c.args:
+                    v = _const_seq(a)
+                    if v is not None and len(v) == 6 and all(isinstance(x, str) for x in v):
+                        self.include = list(v)
+        self.talk_dlg = {s: k for k, s in enumerate(flow['dlg_stmt'])
+                         if self.ops[s][0] in DIALOGUE_OPS}
+        # statements that start showing a menu: a Menu, or the MenuCmd(0)
+        # that starts building one
+        self.menu_starts = {i for i, (op, c) in enumerate(self.ops)
+                            if op == 'Menu' or (op == 'MenuCmd' and c.args and _const_value(c.args[0]) == 0)}
+
+    def succ(self, i, regs):
+        op, c = self.ops[i]
+        nxt = [i + 1] if i + 1 < len(self.ops) else []
+        if op in BRANCH_STOP:
+            return []
+        if op == 'Jump':
+            t = self.labels.get(_const_value(c.args[0]))
+            return [t] if t is not None else []
+        if op == 'Jc':
+            t = self.labels.get(_const_value(c.args[1]))
+            terms = _expr_terms(c.args[0])
+            v = _evaluate(terms, regs) if regs and _reads_result(terms) else None
+            if v is not None:
+                return nxt if v else ([t] if t is not None else [])
+            return nxt + ([t] if t is not None else [])
+        if op == 'Switch':
+            terms = _expr_terms(c.args[0])
+            cases, default = [], None
+            for a in c.args[1:]:
+                if not (isinstance(a, ast.Tuple) and len(a.elts) == 2):
+                    continue
+                lab = self.labels.get(_const_value(a.elts[1]))
+                if lab is None:
+                    continue
+                k = a.elts[0]
+                if isinstance(k, ast.Name) and k.id == 'SWITCH_DEFAULT':
+                    default = lab
+                else:
+                    cases.append((_const_value(k), lab))
+            v = _evaluate(terms, regs) if regs and _reads_result(terms) else None
+            if v is not None:
+                for k, lab in cases:
+                    if k == v:
+                        return [lab]
+                return [default] if default is not None else nxt
+            return [lab for _, lab in cases] + ([default] if default is not None else nxt)
+        return nxt
+
+
+class _BranchGame:
+    """Control flow of every scena file of one language."""
+
+    def __init__(self, parsed):
+        self.flows = {stem: _Flow(ctx['flow']) for stem, (ctx, _d) in parsed.items() if 'flow' in ctx}
+        self.refs = {}
+        self.entered = set()
+        for stem, fl in self.flows.items():
+            for op, c in fl.ops:
+                nodes = [c] if op != 'def' else [x for x in ast.walk(c) if isinstance(x, ast.Call)]
+                for x in nodes:
+                    if not isinstance(x, ast.Call):
+                        continue
+                    name = _call_name(x)
+                    a = _int_args(x)
+                    if name in ('Call', 'Event') and len(a) >= 2:
+                        t = self.target(stem, a[0], a[1])
+                        if t:
+                            self.refs[t] = self.refs.get(t, 0) + 1
+                    elif name == 'BeginChrThread' and len(a) >= 4:
+                        self.enter(stem, a[2], a[3])
+                    elif name == 'DeclNpc' and len(a) >= 13:
+                        self.enter(stem, a[9], a[10])
+                        self.enter(stem, a[11], a[12])
+                    elif name == 'DeclActor' and len(a) >= 10:
+                        self.enter(stem, a[8], a[9])
+                    elif name == 'DeclEvent' and len(a) >= 3:
+                        self.enter(stem, a[1], a[2])
+                    elif name == 'CreateScenaFile' and len(a) > 8:
+                        self.enter(stem, 0, a[8])   # PreInitFunctionIndex
+            # functions 0 and 1, which the engine runs on entering the map
+            self.entered.add((stem, 0))
+            self.entered.add((stem, 1))
+
+    def target(self, stem, slot, fn):
+        if not (isinstance(slot, int) and isinstance(fn, int)) or slot < 0 or fn < 0:
+            return None
+        inc = self.flows[stem].include
+        if slot < len(inc) and inc[slot]:
+            name = inc[slot]
+        else:
+            base = base_stem(stem)
+            name = base if slot == 0 else f'{base}_{slot}'
+        return (name, fn) if name in self.flows and fn in self.flows[name].entry else None
+
+    def enter(self, stem, slot, fn):
+        t = self.target(stem, slot, fn)
+        if t:
+            self.entered.add(t)
+
+    def call_target(self, stem, op, c):
+        if op != 'Call':
+            return None
+        a = _int_args(c)
+        t = self.target(stem, a[0], a[1]) if len(a) >= 2 else None
+        return t if t and self.refs.get(t) == 1 and t not in self.entered else None
+
+    def walk(self, stem, start, after, value, reg_pending=True, block=None):
+        """(file, statement) of the talk ops reached from statement
+        `after` (exclusive). With block=None this follows a menu whose
+        building starts at `start` and whose answer is `value`; with block (a
+        statement index), it walks from a function's entry with nothing known,
+        never passing that statement but passing other menus."""
+        talks, seen = set(), set()
+        stack = [(stem, after + 1, value if block is None else None, (), False)]
+        while stack:
+            f, i, pend, regs, callee = state = stack.pop()
+            fl = self.flows[f]
+            if i >= len(fl.ops) or state in seen or i in fl.boundary:
+                continue
+            seen.add(state)
+            op, c = fl.ops[i]
+            if block is None and i in fl.menu_starts and not (f == stem and i == start):
+                continue
+            if block is not None and f == stem and i == block:
+                continue
+            if i in fl.talk_dlg:
+                talks.add((f, i))
+            t = self.call_target(f, op, c)
+            if t:
+                stack.append((t[0], self.flows[t[0]].entry[t[1]] + 1, None, (), True))
+            rd = dict(regs)
+            if op == 'MenuEnd' and pend is not None:
+                r = _const_value(c.args[0]) if c.args else None
+                rd = {r: pend} if isinstance(r, int) else {}
+                pend = None
+            elif op == 'RunExpression' and len(c.args) >= 2:
+                r = _const_value(c.args[0])
+                v = _evaluate(_expr_terms(c.args[1]), rd)
+                if isinstance(r, int):
+                    if v is None:
+                        rd.pop(r, None)
+                    else:
+                        rd[r] = v
+                else:
+                    rd = {}
+            elif op not in KEEPS_RESULT:
+                rd = {}
+            for j in fl.succ(i, dict(regs)):
+                if block is None and f == stem and not callee and j <= start:
+                    continue    # back to or above the menu
+                stack.append((f, j, pend, tuple(sorted(rd.items())), callee))
+        return talks
+
+    def leaves_menus(self, stem, call):
+        """Whether a Call goes into a function with no MenuCmd in it."""
+        a = _int_args(call)
+        t = self.target(stem, a[0], a[1]) if len(a) >= 2 else None
+        if t is None:
+            return False
+        fl = self.flows[t[0]]
+        i = fl.entry[t[1]] + 1
+        while i < len(fl.ops) and i not in fl.boundary:
+            if fl.ops[i][0] in ('MenuCmd', 'Call'):
+                return False
+            i += 1
+        return True
+
+    def built_values(self, stem, start, show):
+        """{value: set of item texts} of a MenuCmd menu built from `start`
+        to `show`; None if it can't be followed."""
+        fl = self.flows[stem]
+        out = {}
+        seen = set()
+        stack = [(start + 1, 0)]
+        while stack:
+            i, n = st = stack.pop()
+            if st in seen or i >= len(fl.ops) or i in fl.boundary or n > BUILD_LIMIT:
+                if n > BUILD_LIMIT:
+                    return None
+                continue
+            seen.add(st)
+            if i == show:
+                continue
+            op, c = fl.ops[i]
+            if op == 'Menu' or i in fl.menu_starts:
+                return None
+            if op == 'Call' and not self.leaves_menus(stem, c):
+                return None
+            if op == 'MenuCmd':
+                a = _int_args(c)
+                if a and a[0] == 1:
+                    if len(a) < 3 or not isinstance(a[2], str):
+                        return None
+                    text = a[2].strip(' \u3000\x01').lstrip('★').strip(' \u3000')
+                    out.setdefault(n, set()).add(text)
+                    n += 1
+            for j in fl.succ(i, {}):
+                if j <= start:
+                    return None
+                stack.append((j, n))
+        return out
+
+
+def _display_index(answers):
+    """Answer list position -> index among the answers the Choice row shows."""
+    out, k = {}, 0
+    for p, a in enumerate(answers):
+        if _render_segment(a, True):
+            out[p] = k
+            k += 1
+    return out
+
+
+def branch_tags(parsed):
+    """{stem: {dialogue index: (menu's stem, menu dialogue index, (answer
+    indexes...))}} for one language's parsed scena files."""
+    game = _BranchGame(parsed)
+    found = {}  # (stem, dialogue index) -> set of (menu's stem, menu, answers)
+    for stem, (ctx, dialogues) in parsed.items():
+        flow = ctx.get('flow')
+        if not flow or not flow['menus'] or stem not in game.flows:
+            continue
+        fl = game.flows[stem]
+        for midx, m in flow['menus'].items():
+            answers = dialogues[midx][4]
+            disp = _display_index(answers)
+            if m['adds'] is None:
+                values = {p: disp.get(p) for p in range(len(answers))}
+            else:
+                built = game.built_values(stem, m['start'], m['show'])
+                if built is None:
+                    continue
+                values = {}
+                for v, texts in built.items():
+                    ds = {disp.get(answers.index(t)) if t in answers else None for t in texts}
+                    values[v] = ds.pop() if len(ds) == 1 else None
+            shown = {d for d in values.values() if d is not None}
+            if len(shown) < 2:
+                continue
+            reach = {v: game.walk(stem, m['start'], m['show'], v) for v in values}
+            fn_entry = max((e for e in fl.entry.values() if e < m['start']), default=None)
+            if fn_entry is None:
+                continue
+            bypass = game.walk(stem, None, fn_entry, None, block=m['show'])
+            for f, s in set().union(*reach.values()):
+                if (f, s) in bypass:
+                    continue
+                vs = [v for v in values if (f, s) in reach[v]]
+                if any(values[v] is None for v in vs):
+                    continue
+                ds = {values[v] for v in vs}
+                if ds >= shown:
+                    continue
+                found.setdefault((f, game.flows[f].talk_dlg[s]), set()).add((stem, midx, tuple(sorted(ds))))
+    out = {}
+    for (f, d), t in found.items():
+        if len(t) == 1:
+            out.setdefault(f, {})[d] = next(iter(t))
+    return out
+
+
 def main():
     en_files = collect_files(EN_SCENA_ROOT)
     jp_files = collect_files(JP_SCENA_ROOT)
@@ -907,8 +1312,14 @@ def main():
     parsed_en = {stem: parse_scena(en_files[stem]) for stem in en_files}
     link_scena_files(parsed_en)
     link_scena_files(parsed_jp)
+    en_tags = branch_tags(parsed_en)
+    jp_tags = branch_tags(parsed_jp)
 
     rows = []
+    branch_stats = {'tagged': 0, 'cross-file': 0, 'disagree': 0}
+    choice_rows = {}    # (stem, 'en' / 'jp', menu dialogue index) -> row
+    choice_labels = {}  # (stem, row) -> (EN answers, JP answers) as shown
+    tagged = []         # (rows index, stem, row, EN tag, JP tag, has EN, has JP)
     stems = sorted(set(en_files) | set(jp_files))
     for stem in stems:
         scena_num = scena_num_for(stem)
@@ -925,14 +1336,27 @@ def main():
         if unpaired:
             print(f'WARN {stem}: {unpaired} unpaired rows '
                   f'(EN={len(en_d)} JP={len(jp_d)})', file=sys.stderr)
+        en_index = {id(d): k for k, d in enumerate(en_d)}
+        jp_index = {id(d): k for k, d in enumerate(jp_d)}
         rownum = 1
         for en_t, jp_t in pairs:
             canon = jp_t or en_t
             scene_idx, op_name, char_id, _, _, _, _ = canon
             if op_name == MENU_OP:
-                rows.append(menu_row(stem, scene_idx, rownum, en_t, jp_t))
+                rows.append(menu_row(stem, scene_idx, rownum, en_t, jp_t) + [None, None, None])
+                if en_t is not None:
+                    choice_rows[(stem, 'en', en_index[id(en_t)])] = rownum
+                if jp_t is not None:
+                    choice_rows[(stem, 'jp', jp_index[id(jp_t)])] = rownum
+                choice_labels[(stem, rownum)] = tuple(
+                    [x for x in (_render_segment(a, True) for a in t[4]) if x] if t is not None else []
+                    for t in (en_t, jp_t))
                 rownum += 1
                 continue
+            tagged.append((len(rows), stem, rownum,
+                           en_tags.get(stem, {}).get(en_index[id(en_t)]) if en_t is not None else None,
+                           jp_tags.get(stem, {}).get(jp_index[id(jp_t)]) if jp_t is not None else None,
+                           en_t is not None, jp_t is not None))
 
             jp_lines = jp_t[4] if jp_t else []
             en_lines = en_t[4] if en_t else []
@@ -972,20 +1396,51 @@ def main():
                 str(GAME_ID), stem, str(scene_idx), str(rownum),
                 eng_chr, en_search, en_html,
                 jpn_chr, jp_search, jp_html,
-                op_name, pc_icon,
+                op_name, pc_icon, None, None, None,
             ])
             rownum += 1
+
+    for k, stem, row, en_tag, jp_tag, has_en, has_jp in tagged:
+        sides = []
+        for lang, tag, has in (('en', en_tag, has_en), ('jp', jp_tag, has_jp)):
+            if has:
+                sides.append(tag and (tag[0], choice_rows.get((tag[0], lang, tag[1])), tag[2]))
+        if not any(sides):
+            continue
+        if any(t is None or t[1] is None for t in sides) or len(set(sides)) != 1:
+            branch_stats['disagree'] += 1
+            if os.environ.get('BRANCH_DEBUG'):
+                print(f'BRANCH disagree {stem} row {row}: EN {sides[0]} JP {sides[-1]}', file=sys.stderr)
+            continue
+        menu_stem, choice, idx = sides[0]
+        if menu_stem == stem and choice >= row:
+            continue
+        labels = []
+        for answers in choice_labels[(menu_stem, choice)]:
+            if answers and max(idx) >= len(answers):
+                break
+            labels.append(' / '.join(answers[i] for i in idx) if answers else None)
+        else:
+            key = f'{choice}:' + ','.join(map(str, idx))
+            rows[k][12:15] = [key if menu_stem == stem else f'{menu_stem}/{key}'] + labels
+            branch_stats['tagged'] += 1
+            if menu_stem != stem:
+                branch_stats['cross-file'] += 1
 
     with open(OUTPUT, 'w', encoding='utf-8') as f:
         f.write(f'delete from script where game_id = {GAME_ID};\n')
         for row in rows:
             f.write(
                 'insert into script (game_id, fname, scene, row, eng_chr_name, eng_search_text, '
-                'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html) values\n'
+                'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+                'branch_key, eng_branch_text, jpn_branch_text) values\n'
             )
-            f.write("('%s');\n" % "','".join(sql_escape(c) for c in row))
+            f.write('(%s);\n' % ','.join('null' if c is None else "'%s'" % sql_escape(c) for c in row))
 
     print(f'TOTAL = {len(rows)}')
+    print(f'branches: {branch_stats["tagged"]} tagged rows '
+          f'({branch_stats["cross-file"]} keyed to a menu in another file), '
+          f'{branch_stats["disagree"]} left untagged for EN/JP disagreement')
 
 
 if __name__ == '__main__':
