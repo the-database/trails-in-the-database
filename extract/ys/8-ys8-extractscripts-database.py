@@ -51,6 +51,10 @@ timed `MenuAdd(1, "")` that lets a scene be skipped) give none.
 title: their answers are the game's own (YES_NO), not in the script. Dev test
 scripts (tes*, test*) are skipped.
 
+Choice branches: a row reached only through some answers of a menu gets
+branch_key ('<Choice row>:<answer indexes>') and those answers' labels
+(eng_branch_text, jpn_branch_text); see "choice branches" below.
+
 Portraits: the game shows none in dialogue, but its character notebook has a
 drawing of each main character. `text/{ja,en}/drchara.csv` gives each entry's
 name (tab name, and the title name without the age) and its drawing,
@@ -380,8 +384,9 @@ def split_args(toks, start):
 
 
 def parse_file(stem, toks, tl, ctx):
-    """Yield (scene, jpn_chr, eng_chr, jp_lines, en_lines, is a choice) per
-    speech or choice."""
+    """Yield (scene, jpn_chr, eng_chr, jp_lines, en_lines, is a choice, token
+    index, answer values) per speech or choice: answer values are the
+    MenuAdd numbers (None if not a literal), for a choice only."""
     map_names = ctx['map_names'].get(stem, {})
     map_en = ctx['map_en'].get(stem, {})
     scene, func = -1, None
@@ -454,6 +459,7 @@ def parse_file(stem, toks, tl, ctx):
     i = 0
     n = len(toks)
     menu = []                # string token indices of the answers so far
+    values = []              # their MenuAdd numbers
     while i < n:
         t = toks[i]
         if t == 'function' and i + 1 < n and toks[i + 1].startswith('"'):
@@ -461,7 +467,7 @@ def parse_file(stem, toks, tl, ctx):
             func = unquote(toks[i + 1])
             set_name = None
             chr_override = {}
-            menu = []
+            menu, values = [], []
             i += 2
             continue
         if i + 1 < n and toks[i + 1] == '(' and t in ('MenuReset', 'MenuAdd', 'MenuOpen', 'YesNoMenu'):
@@ -471,16 +477,19 @@ def parse_file(stem, toks, tl, ctx):
                 if s:
                     jp = unquote(toks[s[0]])
                     yield (scene, CHOICE_NAMES[1], CHOICE_NAMES[0], list(YES_NO['ja']),
-                           list(YES_NO['en']), (jp, tl.en(s[0], jp)))
+                           list(YES_NO['en']), (jp, tl.en(s[0], jp)), i, [1, 0])
             elif t == 'MenuReset':
-                menu = []
+                menu, values = [], []
             elif t == 'MenuAdd':
-                menu += string_args(args)
+                s = string_args(args)
+                v = br_number(toks[args[0][0]]) if args and len(args[0]) == 1 else None
+                menu += s
+                values += [v if isinstance(v, int) else None] * len(s)
             elif menu:
                 yield (scene, CHOICE_NAMES[1], CHOICE_NAMES[0],
                        [unquote(toks[k]) for k in menu],
-                       [tl.en(k, unquote(toks[k])) for k in menu], ('', ''))
-                menu = []
+                       [tl.en(k, unquote(toks[k])) for k in menu], ('', ''), i, values)
+                menu, values = [], []
             i = j
             continue
         if i + 1 < n and toks[i + 1] == '(' and t in (
@@ -524,10 +533,652 @@ def parse_file(stem, toks, tl, ctx):
                                              int(m.group(1)) if m else None)
                 else:
                     jp_chr, en_chr = '', ''
-                yield scene, jp_chr, en_chr, jp_lines, en_lines, False
+                yield scene, jp_chr, en_chr, jp_lines, en_lines, False, i, None
             i = j
             continue
         i += 1
+
+
+# --- choice branches -------------------------------------------------------
+# Dialogue that follows some answers of a menu gets branch_key ('<row of the
+# Choice row>:<answer indexes>') and those answers' labels. Each function is
+# parsed into a tree (statements, if/else, while, switch, break, continue,
+# return) and walked with a small abstract state:
+#   - which answers of each menu passed on the way here can have led here
+#     (`reach`, most recently opened last);
+#   - which variables hold a menu's result, as {value: answers giving it}
+#     (`env`): the result itself, flags a helper sets per answer, constants
+#     assigned afterwards (`SetFlag(TF_MENU_SELECT, 1)` on one answer's path);
+#     any other assignment, or a call that may write it, drops it.
+# A condition narrows the state on each side by evaluating it for each value
+# a tracked variable can hold (three-valued: other operands are unknown), so
+# ==, !=, <, truth tests, || and && all work, and an else gets what no earlier
+# branch took. Paths join at the end of an if/switch, after a loop and at a
+# loop's head (walked to a fixed point), keeping a menu only if every path
+# passed it: code reachable without passing a menu, or after a loop back
+# above it, gets nothing from it. break/continue/return end a path, so the
+# code after an early exit gets the remaining answers. A row takes the most
+# recently opened menu whose reaching answers are a proper subset of its
+# answers. Calls are followed only into same-file functions referenced
+# nowhere else. Anything this can't read leaves rows untagged.
+
+BR_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\d+(?:\.\d*)?f?|[A-Za-z_$][\w$]*|==|!=|<=|>=|&&|\|\||\S')
+BR_PREC = {'||': 1, '&&': 2, '|': 3, '^': 4, '&': 5, '==': 6, '!=': 6, '<': 7, '<=': 7,
+           '>': 7, '>=': 7, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10}
+BR_UNKNOWN = ('u',)
+
+
+class BrMenu:
+    """A menu the walk can follow: the values its answers give."""
+    def __init__(self, values):
+        self.values = frozenset(values)
+
+
+def br_skip(toks, k):
+    """toks[k] opens a bracket: index after its match."""
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    stack = []
+    while k < len(toks):
+        t = toks[k]
+        if t in pairs:
+            stack.append(pairs[t])
+        elif stack and t == stack[-1]:
+            stack.pop()
+            if not stack:
+                return k + 1
+        k += 1
+    raise ValueError('unbalanced')
+
+
+def br_expr(toks, atom):
+    """Expression tree of a token list; atom(toks, k) -> (node, next k)
+    reads an operand. Unreadable -> BR_UNKNOWN."""
+    k = 0
+
+    def unary():
+        nonlocal k
+        t = toks[k] if k < len(toks) else None
+        if t in ('!', '-', '~'):
+            k += 1
+            return ({'!': '!', '-': 'neg', '~': 'u'}[t], unary())
+        if t == '(':
+            k += 1
+            e = binary(1)
+            if k >= len(toks) or toks[k] != ')':
+                raise ValueError('no )')
+            k += 1
+            return e
+        if t is None:
+            raise ValueError('end')
+        e, k = atom(toks, k)
+        return e
+
+    def binary(minp):
+        nonlocal k
+        left = unary()
+        while k < len(toks) and BR_PREC.get(toks[k], 0) >= minp:
+            op = toks[k]
+            k += 1
+            left = (op, left, binary(BR_PREC[op] + 1))
+        return left
+
+    try:
+        e = binary(1)
+        return e if k == len(toks) else BR_UNKNOWN
+    except (ValueError, IndexError):
+        return BR_UNKNOWN
+
+
+def br_number(t):
+    try:
+        return float(t.rstrip('f')) if '.' in t else int(t)
+    except ValueError:
+        return None
+
+
+def br_keys(e, out=None):
+    out = set() if out is None else out
+    if e[0] == 'v':
+        out.add(e[1])
+    elif e[0] not in ('n', 'u'):
+        for x in e[1:]:
+            br_keys(x, out)
+    return out
+
+
+def _br_truth(x):
+    return None if x is None else bool(x)
+
+
+def _br_val(e, key, v):
+    t = e[0]
+    if t == 'n':
+        return e[1]
+    if t == 'v':
+        return v if e[1] == key else None
+    if t == 'u' or len(e) < 2:
+        return None
+    if t == '!':
+        x = _br_val(e[1], key, v)
+        return None if x is None else int(not x)
+    if t == 'neg':
+        x = _br_val(e[1], key, v)
+        return None if x is None else -x
+    if t in ('&&', '||'):
+        a, b = _br_truth(_br_val(e[1], key, v)), _br_truth(_br_val(e[2], key, v))
+        if t == '&&':
+            return 0 if a is False or b is False else (1 if a and b else None)
+        return 1 if a or b else (0 if a is False and b is False else None)
+    a, b = _br_val(e[1], key, v), _br_val(e[2], key, v)
+    if a is None or b is None:
+        return None
+    try:
+        return {'==': lambda: int(a == b), '!=': lambda: int(a != b), '<': lambda: int(a < b),
+                '<=': lambda: int(a <= b), '>': lambda: int(a > b), '>=': lambda: int(a >= b),
+                '+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b,
+                '/': lambda: a / b, '%': lambda: a % b, '&': lambda: int(a) & int(b),
+                '|': lambda: int(a) | int(b), '^': lambda: int(a) ^ int(b)}[t]()
+    except (ZeroDivisionError, KeyError, TypeError, ValueError):
+        return None
+
+
+# A state: (env {key: (menu, {value: answers})}, reach ((menu, answers), ...),
+# cur {menu id: menu}); None is unreachable.
+BR_START = ({}, (), {})
+
+
+def br_join(*states):
+    out = None
+    for b in states:
+        if b is None:
+            continue
+        if out is None:
+            out = b
+            continue
+        a = out
+        env = {}
+        for k, (m, mp) in a[0].items():
+            o = b[0].get(k)
+            if o is not None and o[0] is m:
+                mp2 = dict(mp)
+                for v, ans in o[1].items():
+                    mp2[v] = mp2.get(v, frozenset()) | ans
+                env[k] = (m, mp2)
+        bpos = {id(m): (i, ans) for i, (m, ans) in enumerate(b[1])}
+        reach, last = [], -1
+        for m, ans in a[1]:
+            hit = bpos.get(id(m))
+            if hit is not None and hit[0] > last:
+                reach.append((m, ans | hit[1]))
+                last = hit[0]
+        cur = {k: m for k, m in a[2].items() if k in b[2] and b[2][k] is m}
+        out = (env, tuple(reach), cur)
+    return out
+
+
+def br_canon(s):
+    if s is None:
+        return None
+    return (frozenset((k, id(m), frozenset(mp.items())) for k, (m, mp) in s[0].items()),
+            tuple((id(m), a) for m, a in s[1]), frozenset((k, id(m)) for k, m in s[2].items()))
+
+
+def br_restrict(s, menu, allowed):
+    """s on the paths where menu's answer was in allowed."""
+    env = {}
+    for k, (m, mp) in s[0].items():
+        if m is menu:
+            mp = {v: a & allowed for v, a in mp.items() if a & allowed}
+            if not mp:
+                return None
+        env[k] = (m, mp)
+    reach = []
+    for m, a in s[1]:
+        if m is menu:
+            a = a & allowed
+            if not a:
+                return None
+        reach.append((m, a))
+    return env, tuple(reach), s[2]
+
+
+def br_refine(s, cond, truth):
+    """s narrowed to the paths where cond is truth."""
+    for key in br_keys(cond):
+        if s is None:
+            return None
+        if key not in s[0]:
+            continue
+        m, mp = s[0][key]
+        keep = frozenset().union(*[a for v, a in mp.items()
+                                   if _br_truth(_br_val(cond, key, v)) in (truth, None)])
+        s = br_restrict(s, m, keep)
+    return s
+
+
+def br_refine_pred(s, key, pred):
+    if s is None or key not in s[0]:
+        return s
+    m, mp = s[0][key]
+    return br_restrict(s, m, frozenset().union(*[a for v, a in mp.items() if pred(v)]))
+
+
+class BrWalk:
+    """Walks function trees and records the joined state at each statement.
+
+    Nodes: ('s', pos, ops), ('if', [(pos, pre ops, cond, body)], else body or
+    None), ('while', pos, cond, body), ('switch', pos, key or None,
+    [(labels, body)]) (labels: ints and 'default'), ('break',),
+    ('continue',), ('ret', pos, ops). Ops: ('open', menu or None,
+    [(key, {answer value: key value} or None for the same)]), ('set', key,
+    constant or None), ('copy', key, from key), ('kill', predicate on keys),
+    ('cur', menu id, menu or None), ('wait', key, menu id), ('call', function
+    name, key for its return value or None)."""
+    def __init__(self, funcs, is_local):
+        self.funcs = funcs
+        self.is_local = is_local
+        self.rec = {}
+        self.stack = []
+
+    def ops(self, ops, s):
+        for op in ops:
+            if s is None:
+                return None
+            env, reach, cur = s
+            t = op[0]
+            if t in ('open', 'wait'):
+                if t == 'wait':
+                    menu = cur.get(op[2])
+                    binds = [(op[1], None)]
+                else:
+                    menu, binds = op[1], op[2]
+                env = dict(env)
+                reach = tuple(x for x in reach if x[0] is not menu)
+                for key, f in binds:
+                    env.pop(key, None)
+                    if menu is not None:
+                        mp = {}
+                        for a in menu.values:
+                            v = a if f is None else f[a]
+                            mp[v] = mp.get(v, frozenset()) | {a}
+                        env[key] = (menu, mp)
+                if menu is not None:
+                    reach += ((menu, menu.values),)
+                s = env, reach, cur
+            elif t == 'set':
+                env = dict(env)
+                old = env.pop(op[1], None)
+                if op[2] is not None and old is not None:
+                    env[op[1]] = (old[0], {op[2]: frozenset().union(*old[1].values())})
+                s = env, reach, cur
+            elif t == 'copy':
+                env = dict(env)
+                env.pop(op[1], None)
+                if op[2] in s[0]:
+                    env[op[1]] = s[0][op[2]]
+                s = env, reach, cur
+            elif t == 'kill':
+                s = {k: v for k, v in env.items() if not op[1](k)}, reach, cur
+            elif t == 'cur':
+                cur = dict(cur)
+                cur[op[1]] = op[2]
+                s = env, reach, cur
+            elif t == 'call':
+                name = op[1]
+                if name in self.stack or name not in self.funcs:
+                    s = {k: v for k, v in env.items() if self.is_local(k)}, reach, cur
+                else:
+                    self.stack.append(name)
+                    inner = ({k: v for k, v in env.items() if not self.is_local(k)}, reach, cur)
+                    fr = {'ret': []}
+                    out = br_join(self.walk(self.funcs[name], inner, fr), *fr['ret'])
+                    self.stack.pop()
+                    if out is None:
+                        return None
+                    env2 = {k: v for k, v in out[0].items() if not self.is_local(k)}
+                    env2.update((k, v) for k, v in env.items() if self.is_local(k))
+                    env2.pop('$ret', None)
+                    if op[2] is not None:
+                        env2.pop(op[2], None)
+                        if '$ret' in out[0]:
+                            env2[op[2]] = out[0]['$ret']
+                    s = env2, out[1], out[2]
+        return s
+
+    def walk(self, nodes, s, fr):
+        for nd in nodes:
+            if s is None:
+                return None
+            k = nd[0]
+            if k == 's':
+                self.rec[nd[1]] = br_join(self.rec.get(nd[1]), s)
+                s = self.ops(nd[2], s)
+            elif k == 'if':
+                rem, outs = s, []
+                for pos, pre, cond, body in nd[1]:
+                    if rem is not None:
+                        self.rec[pos] = br_join(self.rec.get(pos), rem)
+                    rem = self.ops(pre, rem)
+                    outs.append(self.walk(body, br_refine(rem, cond, True), fr))
+                    rem = br_refine(rem, cond, False)
+                outs.append(self.walk(nd[2], rem, fr) if nd[2] is not None else rem)
+                s = br_join(*outs)
+            elif k == 'while':
+                head = s
+                for _ in range(100):
+                    lf = {'brk': [], 'cont': [], 'ret': fr['ret']}
+                    out = self.walk(nd[3], br_refine(head, nd[2], True), lf)
+                    new = br_join(s, out, *lf['cont'])
+                    if br_canon(new) == br_canon(head):
+                        break
+                    head = new
+                else:
+                    raise ValueError('loop did not settle')
+                s = br_join(br_refine(head, nd[2], False), *lf['brk'])
+            elif k == 'switch':
+                key, cases = nd[2], nd[3]
+                labels = [x for c in cases for x in c[0]]
+                if any(x != 'default' and not isinstance(x, int) for x in labels):
+                    key = None
+                explicit = {x for x in labels if x != 'default'}
+                sf = {'brk': [], 'cont': fr.get('cont'), 'ret': fr['ret']}
+                carry = None
+                for case, body in cases:
+                    ent = s
+                    if key is not None:
+                        ent = br_refine_pred(s, key, lambda v, c=case: v in c or (
+                            'default' in c and v not in explicit))
+                    carry = self.walk(body, br_join(carry, ent), sf)
+                outs = [carry] + sf['brk']
+                if 'default' not in labels:
+                    outs.append(br_refine_pred(s, key, lambda v: v not in explicit)
+                                if key is not None else s)
+                s = br_join(*outs)
+            elif k == 'break':
+                if 'brk' in fr:
+                    fr['brk'].append(s)
+                return None
+            elif k == 'continue':
+                if fr.get('cont') is not None:
+                    fr['cont'].append(s)
+                return None
+            elif k == 'ret':
+                s = self.ops(nd[2], s)
+                if s is not None:
+                    fr['ret'].append(s)
+                return None
+        return s
+
+    def run(self, roots):
+        for name in roots:
+            self.walk(self.funcs[name], BR_START, {'ret': []})
+
+
+def br_tag(s):
+    """(menu, answers) the state's row follows, or None."""
+    if s is None:
+        return None
+    for m, ans in reversed(s[1]):
+        if ans != m.values:
+            return m, ans
+    return None
+
+
+def br_columns(tag, choice_row, displayed):
+    """branch_key and (EN, JP) labels for a row following tag = (menu,
+    answer values); displayed[side] = [(answer value, label html)] of the
+    Choice row (choice_row) as shown, [] for a side with no answers.
+    None if the answers don't pick a proper subset of what's shown the same
+    way in both languages."""
+    _menu, ans = tag
+    picks = []
+    for shown in displayed:
+        if not shown:
+            picks.append(None)
+            continue
+        inside = {i for i, (v, _h) in enumerate(shown) if v in ans}
+        if not inside or len(inside) == len(shown):
+            return None
+        picks.append(inside)
+    known = [p for p in picks if p is not None]
+    if not known or any(p != known[0] for p in known):
+        return None
+    idx = sorted(known[0])
+    labels = [' / '.join(displayed[side][i][1] for i in idx) if picks[side] is not None else None
+              for side in (0, 1)]
+    return '%d:%s' % (choice_row, ','.join(map(str, idx))), labels[0], labels[1]
+
+
+# Ys VIII: `function "name" { ... }` in C-like source. A menu's result is the
+# flag its MenuOpen / YesNoMenu names (FLAG[TF_MENU_SELECT]); YesNoMenu gives
+# 1 for Yes and 0 for No. CallFunc("file:name") calls; ExecuteFunc starts a
+# thread. Either may write a flag its function (or what it calls) names.
+YS8_IDENT_RE = re.compile(r'[A-Za-z_]\w*')
+YS8_CALL_TARGET_RE = re.compile(r'^(?:(\w+):)?(\w+)$')
+
+
+def ys8_functions(toks):
+    """[(name, index of its '{')] of a script's functions."""
+    out = []
+    for i in range(len(toks) - 2):
+        if toks[i] == 'function' and toks[i + 1].startswith('"') and toks[i + 2] == '{':
+            out.append((unquote(toks[i + 1]), i + 2))
+    return out
+
+
+def ys8_function_refs(toks):
+    """{function: (identifiers it uses, [(file or None, function) it calls or
+    starts])} for one script."""
+    out = {}
+    for name, start in ys8_functions(toks):
+        end = br_skip(toks, start)
+        idents, calls = set(), []
+        for k in range(start, end):
+            t = toks[k]
+            if t in ('CallFunc', 'ExecuteFunc') and k + 1 < end and toks[k + 1] == '(':
+                for s in toks[k + 2:br_skip(toks, k + 1)]:
+                    m = YS8_CALL_TARGET_RE.match(unquote(s)) if s.startswith('"') else None
+                    if m:
+                        calls.append(m.groups())
+            elif YS8_IDENT_RE.fullmatch(t):
+                idents.add(t)
+        out.setdefault(name, (idents, calls))
+    return out
+
+
+def ys8_touched(index, stem, target, memo, active=()):
+    """Identifiers the function target = (file or None, name) and what it
+    calls may use; None if unknown."""
+    f, name = target
+    key = (f or stem, name)
+    if key in memo:
+        return memo[key]
+    if key in active:
+        return set()
+    info = index.get(key[0], {}).get(name)
+    if info is None:
+        memo[key] = None
+        return None
+    out = set(info[0])
+    for t in info[1]:
+        sub = ys8_touched(index, key[0], t, memo, active + (key,))
+        if sub is None:
+            out = None
+            break
+        out |= sub
+    memo[key] = out
+    return out
+
+
+def ys8_atom(ts, k):
+    t = ts[k]
+    num = br_number(t)
+    if num is not None:
+        return ('n', num), k + 1
+    if t == 'FLAG' and k + 3 < len(ts) + 1 and ts[k + 1:k + 2] == ['['] and ts[k + 3:k + 4] == [']']:
+        return ('v', f'FLAG[{ts[k + 2]}]'), k + 4
+    if t.startswith('"'):
+        return BR_UNKNOWN, k + 1
+    if not YS8_IDENT_RE.fullmatch(t):
+        raise ValueError(t)
+    k += 1
+    while k < len(ts) and ts[k] in ('(', '[', '.'):
+        k = k + 2 if ts[k] == '.' else br_skip(ts, k)
+    return BR_UNKNOWN, k
+
+
+def ys8_cond(toks, a, b):
+    return br_expr(BR_TOKEN_RE.findall(''.join(toks[a:b])), ys8_atom)
+
+
+def ys8_branch_tree(stem, toks, menus, refs, index, memo):
+    """({function: tree}, functions not called from one place here and
+    inlined there, [functions that can't be read]) for BrWalk. menus: {token
+    index of a MenuOpen / YesNoMenu: BrMenu or None}; refs: how often each
+    function name is referenced anywhere."""
+    fns = ys8_functions(toks)
+    names = collections.Counter(name for name, _ in fns)
+    calls = collections.Counter()
+    for k in range(len(toks) - 2):
+        if toks[k] == 'CallFunc' and toks[k + 1] == '(':
+            m = YS8_CALL_TARGET_RE.match(unquote(toks[k + 2])) if toks[k + 2].startswith('"') else None
+            if m and m.group(1) in (None, stem):
+                calls[m.group(2)] += 1
+    inline = {name for name, c in calls.items()
+              if c == 1 and names[name] == 1 and refs[name] == 1}
+
+    def flag_key(arg):
+        if len(arg) == 1 and YS8_IDENT_RE.fullmatch(toks[arg[0]]):
+            return f'FLAG[{toks[arg[0]]}]'
+        return None
+
+    def call_ops(i, name, args):
+        if name in ('MenuOpen', 'YesNoMenu'):
+            key = flag_key(args[0]) if args else None
+            return [('open', menus.get(i), [(key, None)])] if key else []
+        if name == 'SetFlag' and len(args) == 2:
+            key = flag_key(args[0])
+            v = br_number(toks[args[1][0]]) if len(args[1]) == 1 else None
+            return [('set', key, v if isinstance(v, int) else None)] if key else []
+        ops = []
+        if name in ('CallFunc', 'ExecuteFunc'):
+            for arg in args:
+                for k in arg:
+                    m = YS8_CALL_TARGET_RE.match(unquote(toks[k])) if toks[k].startswith('"') else None
+                    if not m:
+                        continue
+                    if name == 'CallFunc' and m.group(1) in (None, stem) and m.group(2) in inline:
+                        ops.append(('call', m.group(2), None))
+                    else:
+                        used = ys8_touched(index, stem, m.groups(), memo)
+                        ops.append(('kill', lambda key, u=used: key.startswith('FLAG[') and (
+                            u is None or key[5:-1] in u)))
+        bare = {toks[k] for arg in args for k in arg
+                if YS8_IDENT_RE.fullmatch(toks[k]) and toks[k - 1] != '['}
+        if bare:
+            ops.append(('kill', lambda key, b=bare: key.startswith('FLAG[') and key[5:-1] in b))
+        return ops
+
+    def block(i):
+        """toks[i] is '{': (nodes, index after its '}')."""
+        i += 1
+        nodes = []
+        while toks[i] != '}':
+            got, i = stmt(i)
+            nodes += got
+        return nodes, i + 1
+
+    def paren(i):
+        if toks[i] != '(':
+            raise ValueError(f'expected ( at {i}')
+        j = br_skip(toks, i)
+        return ys8_cond(toks, i + 1, j - 1), j
+
+    def stmt(i):
+        t = toks[i]
+        if t == '{':
+            return block(i)
+        if t == ';':
+            return [], i + 1
+        if t == 'if':
+            cond, j = paren(i + 1)
+            body, j = stmt(j)
+            other = None
+            if toks[j] == 'else':
+                other, j = stmt(j + 1)
+            return [('if', [(i, [], cond, body)], other)], j
+        if t == 'while':
+            cond, j = paren(i + 1)
+            body, j = stmt(j)
+            return [('while', i, cond, body)], j
+        if t == 'switch':
+            j = br_skip(toks, i + 1)
+            key = ys8_cond(toks, i + 2, j - 1)
+            key = key[1] if key[0] == 'v' else None
+            if toks[j] != '{':
+                raise ValueError(f'switch without a block at {i}')
+            j += 1
+            cases = []
+            while toks[j] != '}':
+                if toks[j] == 'case':
+                    label = toks[j + 1]
+                    if label.endswith(':'):
+                        j += 2
+                    elif toks[j + 2] == ':':
+                        j += 3
+                    else:
+                        raise ValueError(f'odd case at {j}')
+                    v = br_number(label.rstrip(':'))
+                    label = v if isinstance(v, int) else label
+                    if cases and not cases[-1][1]:
+                        cases[-1][0].append(label)
+                    else:
+                        cases.append(([label], []))
+                elif toks[j] in ('default:', 'default'):
+                    j += 1 if toks[j] == 'default:' else 2
+                    if cases and not cases[-1][1]:
+                        cases[-1][0].append('default')
+                    else:
+                        cases.append((['default'], []))
+                else:
+                    if not cases:
+                        raise ValueError(f'code before a case at {j}')
+                    got, j = stmt(j)
+                    cases[-1][1].extend(got)
+            return [('switch', i, key, cases)], j + 1
+        if t in ('break', 'continue', 'return'):
+            j = i + 1
+            if t == 'return':
+                while toks[j] not in (';', '}'):
+                    j += 1
+            if toks[j] == ';':
+                j += 1
+            return [('ret', i, []) if t == 'return' else (t,)], j
+        if YS8_IDENT_RE.fullmatch(t) and toks[i + 1] == '(':
+            args, j = split_args(toks, i + 1)
+            if args == [[]]:
+                args = []
+            if toks[j] == '{':
+                end = br_skip(toks, j)
+                if all(x.startswith('"') or x in (',', ';') for x in toks[j + 1:end - 1]):
+                    j = end
+            if toks[j] == ';':
+                j += 1
+            return [('s', i, call_ops(i, t, args))], j
+        raise ValueError(f'unexpected {t!r} at token {i}')
+
+    funcs, roots, failed = {}, [], []
+    for name, start in fns:
+        key = name if names[name] == 1 else f'{name}#{start}'
+        try:
+            funcs[key] = block(start)[0]
+        except (ValueError, IndexError) as e:
+            # Unbalanced braces in a few scripts: leave the function untagged.
+            failed.append(f'{key}: {e}')
+            continue
+        if key not in inline:
+            roots.append(key)
+    return funcs, roots, failed
 
 
 def load_faces():
@@ -551,6 +1202,8 @@ def load_faces():
 
 
 def sql(s):
+    if s is None:
+        return 'null'
     return "'" + str(s).replace("'", "''") + "'"
 
 
@@ -581,9 +1234,25 @@ def main():
     jp_faces, en_faces = load_faces()
     portraits = 0
 
+    # For choice branches: how often each function is named anywhere (a
+    # call, a thread, a character's script), and what each one uses.
+    refs, index = collections.Counter(), {}
+    for p in sorted(script_dir.glob('*.scp')):
+        toks = tokens(read_cp932(p))
+        for k, t in enumerate(toks):
+            m = YS8_CALL_TARGET_RE.match(unquote(t)) if t.startswith('"') else None
+            if m and toks[k - 1] != 'function':
+                refs[m.group(2)] += 1
+        index[p.stem] = ys8_function_refs(toks)
+    for p in sorted((GAME_DIR / 'map').glob('*/*.arg')):
+        for _f, fn in SCRIPT_REF_RE.findall(read_cp932(p)):
+            refs[fn] += 1
+    memo = {}
+    branch = collections.Counter()
+
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, '
             'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, '
-            'op_name, pc_icon_html')
+            'op_name, pc_icon_html, branch_key, eng_branch_text, jpn_branch_text')
     out = [f'delete from script where game_id = {GAME_ID};\n']
     total_rows, total_misses, no_en, no_jp = 0, 0, 0, 0
     per_file = {}
@@ -591,7 +1260,11 @@ def main():
         toks = tokens(read_cp932(script_dir / f'{stem}.scp'))
         tl = Translator(toks, read_pairs(script_dir / 'en' / f'{stem}.scp'), global_tl)
         row = 0
-        for scene, jp_chr, en_chr, jp_lines, en_lines, choice in parse_file(stem, toks, tl, ctx):
+        rows = []            # [values, token index, menu or None]
+        menus = {}           # token index of a menu -> BrMenu (None: not followed)
+        shown = {}           # id(BrMenu) -> (its row, [(value, html)] shown per EN, JP)
+        for (scene, jp_chr, en_chr, jp_lines, en_lines, choice,
+             pos, answer_values) in parse_file(stem, toks, tl, ctx):
             if choice:
                 jp_html, jp_search, en_html, en_search = render_choice(jp_lines, en_lines, choice)
             else:
@@ -605,10 +1278,47 @@ def main():
             face = jp_faces.get(jp_chr) or en_faces.get(en_chr)
             icon = PORTRAIT_HTML.format(game=GAME_ID, name=face) if face else ''
             portraits += bool(face)
-            vals = (GAME_ID, stem, max(scene, 0), row, en_chr, en_search, en_html,
-                    jp_chr, jp_search, jp_html, '', icon)
+            vals = [GAME_ID, stem, max(scene, 0), row, en_chr, en_search, en_html,
+                    jp_chr, jp_search, jp_html, '', icon, None, None, None]
+            menu = None
+            if choice:
+                branch['menus'] += 1
+                if None not in answer_values:
+                    # What render_choice shows, per language.
+                    pairs = [(render([j], 'cp932')[:2], render([e], 'ascii')[:2], v)
+                             for j, e, v in zip(jp_lines, en_lines, answer_values)]
+                    pairs = [p for p in pairs if p[0][1] or p[1][1]]
+                    menu = menus[pos] = BrMenu(answer_values)
+                    shown[id(menu)] = (row, [[(v, e[0]) for _j, e, v in pairs if e[1]],
+                                             [(v, j[0]) for j, _e, v in pairs if j[1]]])
+            rows.append((vals, pos, menu))
+        try:
+            funcs, roots, failed = ys8_branch_tree(stem, toks, menus, refs, index, memo)
+            for f in failed:
+                print(f'WARN {stem}: no choice branches in {f}', file=sys.stderr)
+            branch['functions unread'] += len(failed)
+            walker = BrWalk(funcs, lambda k: False)
+            walker.run(roots)
+        except (ValueError, IndexError, RecursionError) as e:
+            print(f'WARN {stem}: no choice branches: {e}', file=sys.stderr)
+            branch['files failed'] += 1
+            walker = None
+        tagged_menus = collections.defaultdict(set)
+        for vals, pos, menu in rows:
+            tag = br_tag(walker.rec.get(pos)) if walker and vals[4] != CHOICE_NAMES[0] else None
+            if tag and id(tag[0]) in shown:
+                choice_row, displayed = shown[id(tag[0])]
+                got = br_columns(tag, choice_row, displayed)
+                if got:
+                    vals[12:15] = got
+                    branch['rows'] += 1
+                    tagged_menus[choice_row].update(got[0].split(':')[1].split(','))
+                else:
+                    branch['not shown alike'] += 1
             out.append(f'insert into script ({cols}) values\n'
                        f'({",".join(sql(v) for v in vals)});\n')
+        branch['tagged menus'] += len(tagged_menus)
+        branch['tagged answers'] += sum(len(v) for v in tagged_menus.values())
         if row:
             per_file[stem] = row
         total_rows += row
@@ -659,6 +1369,11 @@ def main():
     print(f'rows with no English: {no_en}; with no Japanese: {no_jp}; '
           f'strings with no translation: {total_misses}', file=err)
     print(f'rows with a portrait: {portraits}', file=err)
+    print(f'choice branches: {branch["tagged menus"]} of {branch["menus"]} menus have tagged '
+          f'rows, {branch["tagged answers"]} answers; {branch["rows"]} rows tagged; '
+          f'{branch["not shown alike"]} rows left untagged (answers not a proper subset '
+          f'shown alike in both languages); {branch["functions unread"]} functions and '
+          f'{branch["files failed"]} files unread', file=err)
     print(f'speakers found from the voice clip: {ctx["by_voice"]}; '
           f'voice ids mapped to a character: {len(ctx["voice_chr"])}', file=err)
     for label, c in (('unknown speaker ids', ctx['unknown_ids']),

@@ -36,6 +36,10 @@ languages), and the portrait is `visual/f_<face>.itp`. `ys-portraits.py
 celceta` converts those to `itp/4/f_<face>.webp`, which pc_icon_html names;
 boxes without a code (minor characters, narration) have none, as in the game.
 
+Choice branches: a row that only some of a menu's answers lead to gets
+branch_key ('<Choice row>:<answer indexes>') and those answers' labels in
+eng_branch_text / jpn_branch_text (each language's scripts walked on their own and a tag kept only where they agree; see branches()).
+
 Writes celceta.sql, celceta-places.sql and celceta-game.sql to the current
 directory.
 """
@@ -60,6 +64,17 @@ SKIP_FILES = {'test'}
 OP_TALK, OP_FLOAT, OP_SET_NAME, OP_CHOICE = 0x8040, 0x8041, 0x803f, 0x8036
 OP_MENU, OP_SHOW_MENU = 0x8035, 0x8037
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR = 0x82dd, 0x82de, 0x82df, 0x82e0
+# Control flow (see branches()). An if is 0x8080 (condition, length of its
+# body), an else-if 0x8081 (the same), an else 0x8082 (length); 0x8087 closes
+# each, and a false condition jumps past it. A switch is 0x8083 (value), its
+# cases 0x8088 (value, distance to the next case), 0x8089 the default, 0x8086
+# (distance) a break; 0x8085 (distance) a jump, back for a loop. 0x804e
+# (thread, length) starts a thread running the commands that follow, up to
+# the 0x8000 (return) ending them, and goes on past them. 0x802c (variable,
+# value) sets a work variable. Distances count from the command's end.
+FLOW_OPS = {'IF': 0x8080, 'ELIF': 0x8081, 'ELSE': 0x8082, 'SWITCH': 0x8083, 'JUMP': 0x8085,
+            'BREAK': 0x8086, 'END': 0x8087, 'CASE': 0x8088, 'DEFAULT': 0x8089, 'RETURN': 0x8000,
+            'SET': 0x802c, 'THREAD': 0x804e, 'TABLE': False, 'CALLS': {0x804f, 0x8053, 0x8054, 0x8113, 0x8114}}
 
 CHOICE = 'CHOICE'               # the speaker code of a choice's row
 CHOICE_NAMES = ('Choice', '選択肢')
@@ -138,6 +153,32 @@ def commands(data, off, size):
     return out
 
 
+def flow(data, off, size):
+    """The commands() of a function as Code commands: (offset, end, opcode,
+    args, None), offsets from the function's start, expressions as
+    ('expr', tokens)."""
+    p, end = off, off + size
+    out = []
+    while p < end:
+        tag, = struct.unpack_from('<H', data, p)
+        p += 2
+        if tag == ARG_INT:
+            out[-1][3].append(struct.unpack_from('<i', data, p)[0])
+            p += 4
+        elif tag == ARG_FLOAT:
+            out[-1][3].append(struct.unpack_from('<f', data, p)[0])
+            p += 4
+        elif tag in (ARG_STR, ARG_EXPR):
+            n, = struct.unpack_from('<I', data, p)
+            raw = data[p + 4:p + 4 + n]
+            out[-1][3].append(raw.decode(ENC, 'replace') if tag == ARG_STR else ('expr', expr_tokens(raw)))
+            p += 4 + n
+        else:
+            out.append([p - 2 - off, 0, tag, [], None])
+        out[-1][1] = p - off
+    return [tuple(c) for c in out]
+
+
 def clean_line(s):
     def park(m):
         base, reading = m.group(1), m.group(2).strip(' \u3000')
@@ -168,24 +209,38 @@ def mark_roo(raw):
 
 
 def parse_script(path):
-    """Dialogue of one script as (scene, speaker code, lines, name override,
-    face): scene is the function's index; override is None, or the name 0x803f
-    set ('' for none shown); face is the box's face code, or None."""
+    """Dialogue of one script as (boxes, scenes). A box is (scene, speaker
+    code, lines, name override, face, values): scene is the function's
+    index; override is None, or the name 0x803f set ('' for none shown); face
+    is the box's face code, or None; values, for a choice, its answers'
+    numbers (one per line), else None. A scene is (Code, {talk command: box},
+    {menu command: (its box or None, result variable, numbers)}), for
+    branches()."""
     data = path.read_bytes()
-    out = []
+    out, scenes = [], []
     for scene, (_name, off, size) in enumerate(functions(data)):
         override = None
-        answers = None          # the open menu's answers, until it shows
-        for op, args in commands(data, off, size):
+        answers = None          # the open menu's answers (number, text), until it shows
+        cmds, plain = flow(data, off, size), commands(data, off, size)
+        assert [c[2] for c in cmds] == [op for op, _ in plain]
+        talks, menus = {}, {}
+        for at, (op, args) in enumerate(plain):
             if op == OP_MENU:
                 if answers is None:
                     answers = []
             elif op == OP_CHOICE:
+                number = args[0] if args and isinstance(args[0], int) else None
                 answers = (answers or []) + [
-                    ' '.join(clean_line(x) for x in mark_roo([a])) for a in args if isinstance(a, str)]
+                    (number, ' '.join(clean_line(x) for x in mark_roo([a])))
+                    for a in args if isinstance(a, str)]
             elif op == OP_SHOW_MENU:
-                if answers and any(answers):
-                    out.append((scene, CHOICE, [x for x in answers if x], None, None))
+                shown = [(n, x) for n, x in answers or [] if x]
+                box = None
+                if shown:
+                    box = len(out)
+                    out.append((scene, CHOICE, [x for _, x in shown], None, None, [n for n, _ in shown]))
+                var = args[0] if args and isinstance(args[0], int) else None
+                menus[at] = (box, var, [n for n, _ in shown])
                 answers = None
             elif op == OP_SET_NAME and args and isinstance(args[0], str):
                 name = args[0]
@@ -194,11 +249,312 @@ def parse_script(path):
                 raw = [a for a in args[1:] if isinstance(a, str)]
                 face = FACE_RE.search(''.join(raw))
                 lines = [clean_line(a) for a in mark_roo(raw)]
+                talks[at] = len(out)
                 out.append((scene, args[0], [x for x in lines if x], override,
-                            face and face.group(1)))
+                            face and face.group(1), None))
             elif op == OP_FLOAT:
                 lines = [clean_line(a) for a in mark_roo([a for a in args if isinstance(a, str)])]
-                out.append((scene, 'UNDEF', [x for x in lines if x], None, None))
+                talks[at] = len(out)
+                out.append((scene, 'UNDEF', [x for x in lines if x], None, None, None))
+        scenes.append((Code(cmds, size, FLOW_OPS, {at: m[1] for at, m in menus.items()}), talks, menus))
+    return out, scenes
+
+
+# --- Choice branches ---------------------------------------------------------
+
+class Unresolved(Exception):
+    """Control flow the walk can't follow: a jump into no command, or a test
+    of a menu's result after a call or a set may have changed it."""
+
+
+# Expression bytecode: postfix tokens. Values the walk can't know are None.
+EXPR_INT, EXPR_FLOAT, EXPR_STR, EXPR_END = 0x1a, 0x1b, 0x2c, 0x1d
+EXPR_VAR = 0x1f                 # work variable: index -> value
+EXPR_NOT, EXPR_SUB, EXPR_EQ, EXPR_AND, EXPR_OR = 0x02, 0x07, 0x0e, 0x10, 0x12
+EXPR_UNKNOWN_ARITY = {0x29: 0, 0x20: 1, 0x22: 1, 0x23: 1, 0x2d: 1, 0x34: 1, 0x35: 1, 0x48: 1,
+                      0x01: 2, 0x05: 2, 0x06: 2, 0x09: 2, 0x0a: 2, 0x0c: 2, 0x0d: 2, 0x21: 2}
+
+
+def expr_tokens(raw):
+    """Postfix tokens of an expression argument, or None if it doesn't parse."""
+    out, p = [], 0
+    try:
+        while p < len(raw):
+            t, = struct.unpack_from('<H', raw, p)
+            p += 2
+            if t in (EXPR_INT, EXPR_FLOAT):
+                out.append(('n', struct.unpack_from('<i' if t == EXPR_INT else '<f', raw, p)[0]))
+                p += 4
+            elif t == EXPR_STR:
+                n, = struct.unpack_from('<I', raw, p)
+                out.append(('n', None))
+                p += 4 + n
+            else:
+                out.append(t)
+    except struct.error:
+        return None
+    return out
+
+
+def evaluate(tokens, var=None, value=None):
+    """An expression's value when work variable `var` holds `value` (None:
+    unknown) and everything else is unknown; None if it can't be known."""
+    if tokens is None:
+        return None
+    st = []
+    try:
+        for t in tokens:
+            if isinstance(t, tuple):
+                st.append(t[1])
+            elif t == EXPR_END:
+                break
+            elif t == EXPR_VAR:
+                i = st.pop()
+                st.append(value if var is not None and i == var and value is not OTHER else None)
+            elif t == EXPR_NOT:
+                a = st.pop()
+                st.append(None if a is None else int(not a))
+            elif t in (EXPR_SUB, EXPR_EQ):
+                b, a = st.pop(), st.pop()
+                st.append(None if a is None or b is None else (a - b if t == EXPR_SUB else int(a == b)))
+            elif t in (EXPR_AND, EXPR_OR):
+                b, a = st.pop(), st.pop()
+                if t == EXPR_AND:
+                    st.append(0 if a == 0 or b == 0 else None if a is None or b is None else 1)
+                else:
+                    st.append(1 if (a not in (None, 0)) or (b not in (None, 0))
+                              else None if a is None or b is None else 0)
+            elif t in EXPR_UNKNOWN_ARITY:
+                for _ in range(EXPR_UNKNOWN_ARITY[t]):
+                    st.pop()
+                st.append(None)
+            else:
+                return None
+    except IndexError:
+        return None
+    return st[-1] if len(st) == 1 else None
+
+
+ANY = object()      # switch value for a case reached by falling into it
+OTHER = object()    # a menu result variable's value after another menu set it
+
+
+class Code:
+    """One function's commands, [(offset, end, opcode, args)] with offsets
+    from the function's start and expression arguments as ('expr', tokens),
+    for walking its control flow. `ops` names the flow opcodes (FLOW_OPS)."""
+
+    def __init__(self, cmds, size, ops, menus):
+        self.cmds, self.size, self.ops = cmds, size, ops
+        self.menus = menus      # {menu command: its result variable}
+        self.at = {c[0]: i for i, c in enumerate(cmds)}
+        self.strict = False
+
+    def index(self, off):
+        if off == self.size:
+            return None             # the function's end
+        if off not in self.at:
+            raise Unresolved(off)
+        return self.at[off]
+
+    def chain_end(self, i):
+        """Where an if's true branch continues: past its else-ifs and else."""
+        while True:
+            off, end, op, args, _ = self.cmds[i]
+            t = end + args[-1]
+            if op == self.ops['ELSE']:
+                return t
+            j = self.index(t)
+            if j is None or self.cmds[j][2] not in (self.ops['ELIF'], self.ops['ELSE']):
+                return t
+            i = j
+
+    def fall(self, i, value):
+        """Successors of falling off command i."""
+        off = self.cmds[i][1]
+        j = self.index(off)
+        if j is None:
+            return []
+        op = self.cmds[j][2]
+        if op in (self.ops['ELIF'], self.ops['ELSE']):
+            return self.jump(self.chain_end(j), value)
+        if op == self.ops['CASE']:
+            return [(j, value, ANY)]
+        return [(j, value, None)]
+
+    def jump(self, off, value, sw=None):
+        j = self.index(off)
+        return [] if j is None else [(j, value, sw)]
+
+    def test(self, args, var, value):
+        tokens = expr_of(args, 0)
+        if value is None and self.strict and reads(tokens, var):
+            raise Unresolved('result tested after it was lost')
+        return evaluate(tokens, var, value)
+
+    def succ(self, i, var, value, sw):
+        """[(command, value, switch value)] after command i, with work
+        variable `var` holding `value` (None: unknown)."""
+        off, end, op, args, extra = self.cmds[i]
+        o = self.ops
+        if i in self.menus:
+            if self.menus[i] == var:
+                value = OTHER
+            return self.fall(i, value)
+        if op == o['RETURN']:
+            return []
+        if op in (o['IF'], o['ELIF']):
+            c = self.test(args, var, value)
+            out = []
+            if c is None or c:
+                out += self.fall(i, value)
+            if c is None or not c:
+                out += self.jump(end + args[-1], value)
+            return out
+        if op == o['ELSE'] or op == o['DEFAULT']:
+            return self.fall(i, value)
+        if op == o['JUMP']:
+            return self.jump(end + args[-1], value)
+        if op == o['THREAD']:
+            # A thread's body, which runs alongside and ends with a return.
+            return self.fall(i, value) + self.jump(end + args[-1], value)
+        if op == o['SWITCH']:
+            x = self.test(args, var, value)
+            if not o['TABLE']:
+                return [(i + 1, value, x)] if i + 1 < len(self.cmds) else []
+            # [expression, count, default, case...]: offsets from the
+            # number's own position (the command's extra field).
+            pos = extra
+            targets = [p + v for p, v in zip(pos[2:], args[2:])]
+            default = targets[0]
+            out, matched = [], False
+            for t in targets[1:]:
+                j = self.index(t)
+                if j is None or self.cmds[j][2] != o['CASE']:
+                    raise Unresolved(t)
+                v = evaluate(expr_of(self.cmds[j][3], 0))
+                if x is None or v is None or v == x:
+                    out += self.fall(j, value)
+                    matched = matched or (x is not None and v == x)
+            if not matched:
+                out += self.jump(default, value)
+            return out
+        if op == o['CASE']:
+            if o['TABLE']:
+                return self.fall(i, value)
+            v = args[0]
+            out = []
+            if sw is None or sw is ANY or sw == v:
+                out += self.fall(i, value)
+            if sw is None or sw is ANY or sw != v:
+                out += self.jump(end + args[-1], value, sw if sw is not ANY else None)
+            return out
+        if op == o['BREAK']:
+            if o['TABLE']:
+                if extra is None:
+                    raise Unresolved(off)
+                return self.jump(end + extra, value)
+            return self.jump(end + args[-1], value)
+        if op == o['SET'] and len(args) >= 2 and evaluate(expr_of(args, 0)) == var:
+            value = evaluate(expr_of(args, 1), var, value)
+        elif op in o['CALLS'] and value is not None:
+            value = None
+        return self.fall(i, value)
+
+
+def expr_of(args, k):
+    a = args[k] if k < len(args) else None
+    if isinstance(a, tuple) and a and a[0] == 'expr':
+        return a[1]
+    if isinstance(a, int):
+        return [('n', a), EXPR_END]
+    return None
+
+
+def reads(tokens, var):
+    return tokens is not None and any(a == ('n', var) and b == EXPR_VAR for a, b in zip(tokens, tokens[1:]))
+
+
+def walk(code, start, var, value, marks, stop=None):
+    """The commands in `marks` reached after menu command `start` with its
+    result variable `var` holding `value`, up to a return, the function's end
+    or a jump back to the menu or above it; with start None, from the
+    function's start with `var` unknown, up to command `stop`."""
+    found, seen = set(), set()
+    code.strict = start is not None
+    stack = code.fall(start, value) if start is not None else [(0, None, None)]
+    while stack:
+        st = stack.pop()
+        i = st[0]
+        if st in seen or i == stop or (start is not None and i <= start):
+            continue
+        seen.add(st)
+        if i in marks:
+            found.add(i)
+        stack += code.succ(i, var, st[1], st[2])
+    return found
+
+
+def branches(scenes, stats):
+    """{talk box: (Choice box, frozenset of answer numbers)} of one script.
+
+    Each menu is walked once per answer number with its result variable
+    holding it: a test of the variable takes only the edges that number
+    takes, any other test both (as does one after another menu set the
+    variable). A walk ends at a return, the function's end and a jump back
+    to the menu or above it (a loop asking again). A box reached by some of
+    the answers but not all is tagged with them, unless the function also
+    reaches it from its start without passing the menu. A box several menus
+    tag keeps the innermost one's tag (a menu inside another's answer), and
+    none if they aren't nested. Calls aren't followed, and a menu whose walk
+    meets flow it can't follow gets no tags."""
+    tags = collections.defaultdict(dict)        # box -> {menu: numbers}
+    nested = collections.defaultdict(set)       # menu -> menus it is inside
+    for scene, (code, talks, menus) in enumerate(scenes):
+        marks = set(talks) | set(menus)
+        for show, (box, var, numbers) in menus.items():
+            if box is None:
+                continue
+            stats['menus'] += 1
+            every = frozenset(numbers)
+            if len(every) < 2:
+                stats['menus with one answer number (untagged)'] += 1
+                continue
+            try:
+                bypassed = walk(code, None, var, None, marks, stop=show)
+                reach = collections.defaultdict(set)
+                for n in every:
+                    for t in walk(code, show, var, n, marks):
+                        reach[t].add(n)
+            except Unresolved:
+                stats['menus with flow not followed (untagged)'] += 1
+                continue
+            for t, ns in reach.items():
+                if ns < every:
+                    if t in bypassed:
+                        stats['boxes also reached without the menu (untagged)'] += 1
+                    elif t in talks:
+                        tags[talks[t]][box] = frozenset(ns)
+                    elif menus[t][0] is not None:
+                        nested[menus[t][0]].add(box)
+    out = {}
+    for t, ts in tags.items():
+        inner = [m for m in ts if all(o == m or o in outer(m, nested) for o in ts)]
+        if not inner:
+            stats['boxes reached from two menus (untagged)'] += 1
+            continue
+        out[t] = (inner[0], ts[inner[0]])
+    return out
+
+
+def outer(menu, nested):
+    """The menus `menu` is inside, directly or not."""
+    out, todo = set(), [menu]
+    while todo:
+        for m in nested[todo.pop()]:
+            if m not in out:
+                out.add(m)
+                todo.append(m)
     return out
 
 
@@ -305,6 +661,8 @@ def render(lines, html, words=None, choice=False):
 
 
 def sql(s):
+    if s is None:
+        return 'null'
     return "'" + str(s).replace("'", "''") + "'"
 
 
@@ -343,24 +701,26 @@ def main():
 
     # English words, to tell split words from compounds.
     words = set()
-    for d in scripts['en'].values():
-        for _, _, lines, _, _ in d:
+    for d, _ in scripts['en'].values():
+        for _, _, lines, _, _, _ in d:
             for line in lines:
                 words.update(w.lower() for w in WORD_RE.findall(line))
 
     stats = collections.Counter()
+    bstats = collections.Counter()      # choice branches
     unknown = collections.Counter()
     faces = set()
     rows = []
     for stem in stems:
-        jp_d, en_d = scripts['ja'][stem], scripts['en'][stem]
+        (jp_d, jp_scenes), (en_d, en_scenes) = scripts['ja'][stem], scripts['en'][stem]
         if [d[:2] for d in jp_d] != [d[:2] for d in en_d]:
             print(f'WARN {stem}: English and Japanese differ (JP={len(jp_d)} EN={len(en_d)}); skipped',
                   file=err)
             stats['skipped files'] += 1
             continue
         row = 0
-        for j, e in zip(jp_d, en_d):
+        rows_of = {}            # box -> its row, in rows
+        for k, (j, e) in enumerate(zip(jp_d, en_d)):
             if not j[2] and not e[2]:
                 continue
             scene, code = j[0], j[1]
@@ -377,14 +737,38 @@ def main():
                 stats['faces with no image'] += 1
             row += 1
             choice = code == CHOICE
+            rows_of[k] = len(rows)
             rows.append((GAME_ID, stem, scene, row, eng, render(e[2], False, words, choice),
                          render(e[2], True, choice=choice), jpn, render(j[2], False, choice=choice),
                          render(j[2], True, choice=choice),
-                         '', icon))
+                         '', icon, None, None, None))
         stats['files'] += bool(row)
 
+        # Choice branches: each language's script is walked on its own, and
+        # a box keeps a tag only if both agree on it.
+        tags = [branches(sc, bstats if lang == 'ja' else collections.Counter())
+                for lang, sc in (('ja', jp_scenes), ('en', en_scenes))]
+        for k in sorted(set(tags[0]) | set(tags[1])):
+            if tags[0].get(k) != tags[1].get(k):
+                bstats['boxes the languages tag differently (untagged)'] += 1
+                continue
+            if k not in rows_of:
+                continue
+            box, numbers = tags[0][k]
+            j, e = jp_d[box], en_d[box]
+            if j[5] != e[5] or box not in rows_of:
+                bstats['menus whose answers differ between the languages (untagged)'] += 1
+                continue
+            picks = [i for i, n in enumerate(j[5]) if n in numbers]
+            r = rows[rows_of[k]]
+            rows[rows_of[k]] = r[:12] + (
+                f'{rows[rows_of[box]][3]}:{",".join(map(str, picks))}',
+                ' / '.join(render([e[2][i]], True) for i in picks) if e[2] else None,
+                ' / '.join(render([j[2][i]], True) for i in picks) if j[2] else None)
+
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
-            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+            'branch_key, eng_branch_text, jpn_branch_text')
     out = [f'delete from script where game_id = {GAME_ID};\n']
     for r in rows:
         stats['no English'] += not r[5]
@@ -420,6 +804,12 @@ def main():
           f'face codes with no image: {stats["faces with no image"]}', file=err)
     print(f'unnamed speakers: {sum(unknown.values())} rows; top: {unknown.most_common(15)}',
           file=err)
+    tagged = [r for r in rows if r[12]]
+    bstats['rows tagged'] = len(tagged)
+    bstats['menus with tagged rows'] = len({(r[1], r[12].split(':')[0]) for r in tagged})
+    bstats['answers with tagged rows'] = len({(r[1], r[12].split(':')[0], a) for r in tagged
+                                              for a in r[12].split(':')[1].split(',')})
+    print('choice branches: ' + '; '.join(f'{k}: {v}' for k, v in sorted(bstats.items())), file=err)
 
 
 if __name__ == '__main__':
