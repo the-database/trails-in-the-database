@@ -16,8 +16,9 @@ database, using the PS Vita Evolution scenario files:
     it there) and takes that row's scene.
 
 Menus shown one after another with the same answers (one per branch, marking
-the current pick with ★) become one row. Left out: one-answer menus (headings
-in document viewers), menus the English patch leaves in Japanese (developer
+the current pick with ★) become one row. One-answer menus are kept: they are
+real (document viewers walk through a text one section at a time). Left out:
+menus the English patch leaves in Japanese (developer
 menus) except plain Yes/No ones, which are kept without English, and menus of
 ◇ answers (developer flag setters).
 
@@ -240,17 +241,6 @@ def main(argv):
             jm, em = [], []
         if not rows and not jm:
             continue
-        # One-answer menus are headings drawn in a menu window (document
-        # viewers, notice boards), not choices.
-        single = [k for k, (_, a) in enumerate(jm) if len(a) == 1]
-        if single and len(jm) == len(em):
-            for k in single:
-                report.append('left out %s (heading, one answer): %s | %s' % (fname, jm[k][1][0], em[k][1][0]))
-            stats['one-answer headings left out'] += len(single)
-            jm = [m for k, m in enumerate(jm) if k not in single]
-            em = [m for k, m in enumerate(em) if k not in single]
-            if not rows and not jm:
-                continue
         # Developer menus: ones the English patch left in Japanese, and ones
         # whose answers are marked ◇ (flag setters for skipping ahead).
         # A plain Yes/No the patch missed is kept, with no English.
