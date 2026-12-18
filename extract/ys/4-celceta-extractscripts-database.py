@@ -23,8 +23,8 @@ Dialogue is opcode 0x8040 (speaker handle, three lines) and 0x8041 (floating
 text: voices in Adol's head, inscriptions; three ints, then ten lines).
 0x803f sets the name shown for the lines that follow ('' restores the
 speaker's own name, ' ' shows none). A choice is a run of 0x8036 (number,
-text), one per answer, shown by 0x8037; it is one row with no speaker, its
-answers listed (CHOICE_HTML). The party's handles aren't in any
+text), one per answer, shown by 0x8037; it is one row, its speaker Choice /
+選択肢 (so all of them can be listed) and its answers listed (CHOICE_HTML). The party's handles aren't in any
 map file, so their names are in PARTY. `UNDEF` is narration.
 
 A box with a portrait opens with a face code, `#<face>F` (the same in both
@@ -57,7 +57,8 @@ OP_TALK, OP_FLOAT, OP_SET_NAME, OP_CHOICE = 0x8040, 0x8041, 0x803f, 0x8036
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR = 0x82dd, 0x82de, 0x82df, 0x82e0
 
 CHOICE = 'CHOICE'               # the speaker code of a choice's row
-NARRATION = {'UNDEF', 'PLAYER1', CHOICE}
+CHOICE_NAMES = ('Choice', '選択肢')
+NARRATION = {'UNDEF', 'PLAYER1'}
 CHOICE_HTML = '<div class="choices">{}</div>'
 PARTY = {
     'ADOL': ('Adol', 'アドル'),
@@ -321,6 +322,8 @@ def main():
     def speaker(code, override, lang, stem):
         if override is not None:
             return override
+        if code == CHOICE:
+            return CHOICE_NAMES[0 if lang == 'en' else 1]
         if code in NARRATION:
             return ''
         if code in PARTY:
