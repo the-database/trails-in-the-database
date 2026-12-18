@@ -15,6 +15,14 @@ Differences from db2/horizon:
 Active voice (the party banter that plays on the field) comes from
 t_active_voice.tbl and goes in as one more file, `active_voice`; see
 active_voice_exchanges.
+
+Dialogue choices: menu_create(id, ...) starts a menu, menu_additem(id,
+"answer", value) adds an answer (often in if/else branches, so the answers
+of every branch are listed, repeats merged) and menu_open(id, ...) shows
+it. Each shown menu is one row where it is shown, speaker Choice / 選択肢
+(CHOICE_NAMES), the answers listed in <div class="choices">. Menus in the
+developers' maps (a0000-a4xxx, debug, personaltemplate) and test functions
+(DEBUG_MENU_FN_RE) are left out.
 """
 
 import ast
@@ -235,7 +243,7 @@ def parse_script(path):
 
     events = []
     for m in FN_HEADER_RE.finditer(src):
-        events.append((m.start(), 'fn', None))
+        events.append((m.start(), 'fn', m.group(1)))
     for m in DIALOGUE_CALL_RE.finditer(src):
         if _in_suppress(m.start()):
             continue
@@ -248,21 +256,50 @@ def parse_script(path):
         end = _find_balanced(src, m.end() - 1)
         if end != -1:
             events.append((m.start(), 'set_name', src[m.start():end]))
+    menus_ok = not DEBUG_MENU_FILE_RE.match(os.path.basename(path))
+    for m in MENU_CALL_RE.finditer(src) if menus_ok else ():
+        if _in_suppress(m.start()):
+            continue
+        end = _find_balanced(src, m.end() - 1)
+        if end != -1:
+            events.append((m.start(), 'menu_' + m.group(1), src[m.start():end]))
     events.sort(key=lambda e: e[0])
 
     dialogues = []
     scene_idx = -1
     latched = {}
+    fn_name = ''
+    menus = {}
 
     for _pos, kind, payload in events:
         if kind == 'fn':
             scene_idx += 1
             latched = {}
+            fn_name = payload
+            menus = {}
             continue
         if scene_idx < 0:
             continue
         args = _parse_call_args(payload)
         if args is None:
+            continue
+
+        if kind.startswith('menu_'):
+            if not args or DEBUG_MENU_FN_RE.search(fn_name):
+                continue
+            key = ast.dump(args[0])
+            if kind == 'menu_create':
+                # A menu created in each branch of an if/else is one
+                # menu with every branch's answers.
+                menus.setdefault(key, [])
+            elif kind == 'menu_additem':
+                text = _const_value(args[1]) if len(args) > 1 else None
+                if key in menus and isinstance(text, str):
+                    text = menu_answer(text)
+                    if text and text not in menus[key]:
+                        menus[key].append(text)
+            elif menus.get(key):
+                dialogues.append((scene_idx, MENU_CHR, menus.pop(key), None, ''))
             continue
 
         if kind == 'set_name':
@@ -464,6 +501,34 @@ def clean_text(lines, joiner):
     text = text.replace('㈱', '♥')
     text = _render_ruby(text, html=(joiner == '<br/>'))
     return text.strip()
+
+
+# Dialogue choices; see the module docstring. MENU_CHR stands in for the
+# speaker so EN and JP menus pair like dialogue.
+MENU_CHR = 'MENU'
+CHOICE_NAMES = ('Choice', '選択肢')
+MENU_CALL_RE = re.compile(r'\bmenu_(create|additem|open)\s*\(')
+DEBUG_MENU_FILE_RE = re.compile(r'^(a\d|debug|personaltemplate)')
+# Scene-jump NPCs, pose and motion viewers, cut pickers and test functions.
+DEBUG_MENU_FN_RE = re.compile(r'^(TK_Dummykun|TKFront$|DadaPlayMotion$|SelectScene$)|[Tt][Ee][Ss][Tt]')
+
+
+def menu_answer(text):
+    return ANGLE_TAG_RE.sub('', _mark_ruby(text)).strip(' \u3000')
+
+
+def choice_row(stem, scene, rownum, en_answers, jp_answers):
+    def side(answers, html):
+        answers = [x for x in (clean_text([a], '<br/>' if html else ' ') for a in answers) if x]
+        if not answers:
+            return ''
+        if not html:
+            return ' / '.join(answers)
+        return '<div class="choices">' + ''.join(f'<div>{a}</div>' for a in answers) + '</div>'
+    return [str(GAME_ID), stem, str(scene), str(rownum),
+            CHOICE_NAMES[0] if en_answers else '', side(en_answers, False), side(en_answers, True),
+            CHOICE_NAMES[1] if jp_answers else '', side(jp_answers, False), side(jp_answers, True),
+            '', '']
 
 
 def sql_escape(s):
@@ -727,6 +792,12 @@ def main():
             scene = jp_scene if jp_t else en_scene
             chr_id = jp_chr if jp_chr is not None else en_chr
             vid = jp_voice or en_voice
+
+            if (en_t or jp_t)[1] == MENU_CHR:
+                rows.append(choice_row(stem, scene, rownum,
+                                       en_lines if en_t else [], jp_lines if jp_t else []))
+                rownum += 1
+                continue
 
             eng_chr = speaker(en_chr if en_t else chr_id, en_override,
                               en_tname, 'name', voice_id=vid)

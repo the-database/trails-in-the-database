@@ -7,6 +7,15 @@ EN and JP rows are paired by position within each file. Character display
 names come from CreateChr calls in scena files, keyed by the Chinese
 ChrTable key shared between EN and JP decompiles.
 
+Dialogue choices: MenuCreate(id, ...) starts a menu, MenuAddItem(id,
+'answer', value) adds an answer (some inside If branches, so the answers
+of every branch are listed, repeats merged) and MenuShow(id,
+var) shows it. Each shown menu is one row where it is shown, its speaker
+Choice / 選択肢 and its answers listed (CHOICE_HTML); EN and JP menus pair
+like the dialogue. Menus in the developers' maps (a0xxx-a2xxx: animation,
+battle and flag tests) and debug files are left out. The engine's menus
+carry no title.
+
 Active voice (the party banter that plays on the field) comes from
 t_active.tbl and goes in as one more file, `active_voice`; see
 active_voice_exchanges.
@@ -226,6 +235,16 @@ def _extract_segments(node):
     return [(v, p) for v, p in segments if p or v is not None]
 
 
+CHOICE_NAMES = ('Choice', '選択肢')
+# Developer maps and files whose menus are tests (chapter, battle,
+# animation and flag select).
+DEBUG_MENU_RE = re.compile(r'^a\d|debug')
+
+
+def choice_html(answers):
+    return '<div class="choices">' + ''.join(f'<div>{a}</div>' for a in answers) + '</div>'
+
+
 def _is_scena_code_decorated(func):
     for dec in func.decorator_list:
         target = dec.func if isinstance(dec, ast.Call) else dec
@@ -308,10 +327,25 @@ def parse_script(path, chr_key_to_id):
         # bound to the very next dialogue can't survive a function
         # boundary) but preserve the persistent latched dict.
         pending_anon = ''
+        menus = {}             # menu id -> answers added since MenuCreate
         for call in _iter_calls_in_order(node):
             if not isinstance(call.func, ast.Name):
                 continue
             name = call.func.id
+            if name in ('MenuCreate', 'MenuAddItem', 'MenuShow') and call.args:
+                mid = call.args[0].value if isinstance(call.args[0], ast.Constant) else None
+                if name == 'MenuCreate':
+                    # A menu created in each branch of an if/else is one
+                    # menu with every branch's answers.
+                    menus.setdefault(mid, [])
+                elif name == 'MenuAddItem':
+                    if mid in menus and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) \
+                            and isinstance(call.args[1].value, str) \
+                            and call.args[1].value not in menus[mid]:
+                        menus[mid].append(call.args[1].value)
+                elif menus.get(mid):
+                    dialogues.append((scene_idx, None, menus.pop(mid), 'menu', '', None, []))
+                continue
             if name == 'OP_27' and len(call.args) >= 2:
                 n_arg, id_arg = call.args[0], call.args[1]
                 if not (isinstance(n_arg, ast.Constant) and isinstance(n_arg.value, str)):
@@ -921,6 +955,11 @@ def main():
             rownum = 1
             en_d, _ = get(en_map.get(stem))
             jp_d, _ = get(jp_map.get(stem))
+            if DEBUG_MENU_RE.search(stem):
+                en_d = [d for d in en_d if d[3] != 'menu']
+                jp_d = [d for d in jp_d if d[3] != 'menu']
+            if not en_d and not jp_d:
+                continue
             talk_fb = talk_fallback(stem) if kind == 'talk' else None
 
             pairs = align_scenes(en_d, jp_d)
@@ -955,6 +994,20 @@ def main():
                         jp_raw = speaker_name(en_char, '', jp_tname, jpn_names, talk_fb, voice_id=vid)
                 eng_chr = normalize_name(en_raw)
                 jpn_chr = normalize_name(jp_raw)
+
+                if (en_t or jp_t)[3] == 'menu':
+                    en_ans = [a for a in (clean_text([x], ' ') for x in en_parts) if a]
+                    jp_ans = [a for a in (clean_text([x], ' ') for x in jp_parts) if a]
+                    rows.append([
+                        str(GAME_ID), stem, str(scene), str(rownum),
+                        CHOICE_NAMES[0] if en_ans else '',
+                        ' / '.join(en_ans), choice_html(en_ans) if en_ans else '',
+                        CHOICE_NAMES[1] if jp_ans else '',
+                        ' / '.join(jp_ans), choice_html(jp_ans) if jp_ans else '',
+                        '', '',
+                    ])
+                    rownum += 1
+                    continue
 
                 pfile = (row_portrait(jp_char, talk_fb, voice_id=vid)
                          or row_portrait(en_char, talk_fb, voice_id=vid))
