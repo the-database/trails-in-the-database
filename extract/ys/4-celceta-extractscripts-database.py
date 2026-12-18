@@ -75,6 +75,15 @@ RUBY_RE = re.compile(r'([\u3400-\u9fff々〆ヶ]+)#\d+R([^#]*)#R')
 CODE_RE = re.compile(r'#-?\d*[A-Za-z]')
 RUBY_OPEN, RUBY_SEP, RUBY_CLOSE = '\x01', '\x02', '\x03'
 RUBY_MARK_RE = re.compile(r'\x01([^\x01-\x03]*)\x02([^\x01-\x03]*)\x03')
+# Animal speech, which the party reads only with the Sacred Beast Collar: `#2r`
+# switches to the rune font until `#0r`, across the box's lines (the Roos'
+# Nest, mp6210 and mp6210m, and the frogs of sd3110, the Frogs' Inn). The site
+# shows it in Celceta's runes (ys-roo-font.py) until clicked, as for Origin.
+FONT_RE = re.compile(r'#(\d+)r')
+ROO_OPEN, ROO_CLOSE = '\x04', '\x05'
+EMPTY_ROO_RE = re.compile(r'\x04(\s*)\x05')
+ROO_HTML = ('<span class="roo roo-runes roo-ysc" role="button" tabindex="0" '
+            'title="Runes: click to read">')
 WHITESPACE_RE = re.compile(r'\s+')
 # An English word split across lines: `enthu-` / `siasm`.
 SPLIT_WORD_RE = re.compile(r'([A-Za-z]+)-$')
@@ -128,8 +137,25 @@ def clean_line(s):
             return base
         return RUBY_OPEN + base + RUBY_SEP + reading + RUBY_CLOSE
     s = CODE_RE.sub('', RUBY_RE.sub(park, s))
+    s = EMPTY_ROO_RE.sub(r'\1', s.strip(' \u3000'))
     # The decoder maps Shift-JIS NEC `♥` onto `㈱` (see the Trails extractors).
     return s.replace('㈱', '♥').strip(' \u3000')
+
+
+def mark_roo(raw):
+    """A box's lines with their rune-font stretches between ROO_OPEN and
+    ROO_CLOSE, each line closing its own."""
+    out, on = [], False
+    for s in raw:
+        parts = FONT_RE.split(s)
+        line = (ROO_OPEN if on else '') + parts[0]
+        for font, text in zip(parts[1::2], parts[2::2]):
+            if (font == '2') != on:
+                on = not on
+                line += ROO_OPEN if on else ROO_CLOSE
+            line += text
+        out.append(line + (ROO_CLOSE if on else ''))
+    return out
 
 
 def parse_script(path):
@@ -147,11 +173,11 @@ def parse_script(path):
             elif op == OP_TALK and args:
                 raw = [a for a in args[1:] if isinstance(a, str)]
                 face = FACE_RE.search(''.join(raw))
-                lines = [clean_line(a) for a in raw]
+                lines = [clean_line(a) for a in mark_roo(raw)]
                 out.append((scene, args[0], [x for x in lines if x], override,
                             face and face.group(1)))
             elif op == OP_FLOAT:
-                lines = [clean_line(a) for a in args if isinstance(a, str)]
+                lines = [clean_line(a) for a in mark_roo([a for a in args if isinstance(a, str)])]
                 out.append((scene, 'UNDEF', [x for x in lines if x], None, None))
     return out
 
@@ -244,7 +270,9 @@ def render(lines, html, words=None):
     if html:
         text = '<br/>'.join(lines)
         text = RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', text)
+        text = text.replace(ROO_OPEN, ROO_HTML).replace(ROO_CLOSE, '</span>')
     else:
+        lines = [x.replace(ROO_OPEN, '').replace(ROO_CLOSE, '') for x in lines]
         text = join_search(lines, words) if words is not None else ' '.join(lines)
         text = WHITESPACE_RE.sub(' ', RUBY_MARK_RE.sub(r'\1', text))
     for ch in (RUBY_OPEN, RUBY_SEP, RUBY_CLOSE):

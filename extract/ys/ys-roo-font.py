@@ -1,4 +1,4 @@
-"""Build the site's Roo font from Ys Origin's own Roo glyphs.
+"""Build the site's Roo fonts from the games' own Roo glyphs.
 
 Ys Origin draws Roo speech in runes. The glyphs are `image/extfont<px>.bmp`
 in the game's NNI archive (read as `ys-portraits.py` reads it; `YSO_DIR`,
@@ -21,14 +21,26 @@ a space and 2 an apostrophe), and the capitals A D E F I J K N O P S T U V
 are Origin's cells 38-51 in that order (letter pairs: "maSer" is master,
 "Te" the); Y is y's rune.
 
-Each font maps its game's characters, so the site can set Roo text in it. Each
-cell's brightness is the glyph (the outline is left out), scaled up 8x with
-ImageMagick (`magick` on PATH) to smooth the 40 px edges, thresholded,
-traced and simplified. The results are WOFF 1.0 files (zlib), written as
-`yso-roo.woff` (Origin) and `ys2-roo.woff` (Ys II) in the current
-directory; copy them to the frontend's `src/sites/ys/fonts/`.
+Ys: Memories of Celceta has its own drawing of the same runes,
+`system/runefont.itp` in the Steam install (`YSC_DIR`): u32 0x50111001,
+width 512, height 256, 256 colours, then two compressed blocks as in an ITP
+1004 (`ys-portraits.py`'s freadp), the palette (white, alpha 0-255) and the
+pixels, 32x32 tiles one after another, tile n being character n. It has
+! ' , - . 0-9 ?, the runes for a-z and Ys II's fourteen capitals. The
+script's `#2r` switches to it and `#0r` back; the program (Ysc_dx11.exe,
+whose code is SteamStub-encrypted: the loop at 0x475ae0 once decrypted)
+masks each byte to 7 bits, turns A-Z into a-z in that mode and draws tile
+c, so a letter of either case is its rune and the capitals are unused.
 
-    python ys-roo-font.py   # -> yso-roo.woff, ys2-roo.woff
+Each font maps its game's characters, so the site can set Roo text in it. Each
+cell's brightness (Origin, whose outline is left out) or alpha (Celceta) is
+the glyph, scaled up 8x with ImageMagick (`magick` on PATH) to smooth the
+edges, thresholded, traced and simplified. The results are WOFF 1.0 files
+(zlib), written as `yso-roo.woff` (Origin), `ys2-roo.woff` (Ys II) and
+`ysc-roo.woff` (Celceta) in the current directory; copy them to the
+frontend's `src/sites/ys/fonts/`.
+
+    python ys-roo-font.py   # -> yso-roo.woff, ys2-roo.woff, ysc-roo.woff
 """
 
 import importlib.util
@@ -39,22 +51,32 @@ import tempfile
 import zlib
 from pathlib import Path
 
-CELL = 40                   # px, extfont40.bmp
 UP = 8                      # upscale before tracing
 UPM = 1000                  # font units per em; a cell is one em
-UNIT = UPM / CELL / UP      # font units per upscaled pixel
 TOLERANCE = 1.0             # simplification, in upscaled pixels
 SIDE = 2 * UP               # side bearing, in upscaled pixels (2 px)
 
+ALPHABET = 'abcdefghijklmnopqrstuvwxyz'
 LETTER_FIRST = 12
-LETTERS = {ch: LETTER_FIRST + i for i, ch in enumerate('abcdefghijklmnopqrstuvwxyz')}
+LETTERS = {ch: LETTER_FIRST + i for i, ch in enumerate(ALPHABET)}
 SYMBOLS = {'*': 1, '@': 2, '$': 3, '^': 4, '{': 5, '}': 6, '#': 7}
 YS2_CAPITALS = dict(zip('ADEFIJKNOPSTUV', range(38, 52)), Y=LETTERS['y'])
-# File -> (family, {character: cell}).
+RUNEFONT_ITP = 0x50111001
+YSC_TILE = 32
+YSC_PUNCTUATION = "!',-.0123456789?"
+# Glyph sources: cell size in px, and the cells of the a-z runes.
+SOURCES = {
+    'origin': (40, [LETTERS[ch] for ch in ALPHABET]),
+    'celceta': (YSC_TILE, [ord(ch) for ch in ALPHABET]),
+}
+# File -> (family, source, {character: cell}).
 FONTS = {
-    'yso-roo.woff': ('Ys Origin Roo', {**LETTERS, **{ch.upper(): c for ch, c in LETTERS.items()},
-                                       **SYMBOLS}),
-    'ys2-roo.woff': ('Ys II Roo', {**LETTERS, **YS2_CAPITALS}),
+    'yso-roo.woff': ('Ys Origin Roo', 'origin',
+                     {**LETTERS, **{ch.upper(): c for ch, c in LETTERS.items()}, **SYMBOLS}),
+    'ys2-roo.woff': ('Ys II Roo', 'origin', {**LETTERS, **YS2_CAPITALS}),
+    'ysc-roo.woff': ('Ys Celceta Roo', 'celceta',
+                     {**{ch: ord(ch) for ch in ALPHABET + YSC_PUNCTUATION},
+                      **{ch.upper(): ord(ch) for ch in ALPHABET}}),
 }
 
 
@@ -66,25 +88,54 @@ def load_portraits_module():
     return module
 
 
-def read_cells(wanted):
+SMOOTH = ['-filter', 'Triangle', '-resize', f'{UP * 100}%', '-threshold', '50%',
+          '-compress', 'none']
+
+
+def read_cells(source, wanted):
     """{cell: (w, h, [0/1 rows])} of the upscaled, thresholded cells."""
     yp = load_portraits_module()
-    files = yp.nni_files(yp.GAMES['origin']['dir'] / 'release' / 'data.ni', 'image/extfont')
-    bmp = files['image/extfont40.bmp']
     out = {}
     with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / 'extfont40.bmp'
-        src.write_bytes(bmp)
-        for cell in wanted:
-            dst = Path(tmp) / f'{cell}.pgm'
-            subprocess.run(
-                ['magick', str(src), '-crop', f'{CELL}x{CELL}+0+{cell * CELL}', '+repage',
-                 '-fill', 'black', '-opaque', '#007F00', '-colorspace', 'gray',
-                 '-filter', 'Triangle', '-resize', f'{UP * 100}%',
-                 '-threshold', '50%', '-compress', 'none', f'pgm:{dst}'],
-                check=True)
-            out[cell] = parse_pgm(dst.read_text())
+        if source == 'origin':
+            files = yp.nni_files(yp.GAMES['origin']['dir'] / 'release' / 'data.ni', 'image/extfont')
+            src = Path(tmp) / 'extfont40.bmp'
+            src.write_bytes(files['image/extfont40.bmp'])
+            cell_px = SOURCES[source][0]
+            for cell in wanted:
+                dst = Path(tmp) / f'{cell}.pgm'
+                subprocess.run(
+                    ['magick', str(src), '-crop', f'{cell_px}x{cell_px}+0+{cell * cell_px}',
+                     '+repage', '-fill', 'black', '-opaque', '#007F00', '-colorspace', 'gray',
+                     *SMOOTH, f'pgm:{dst}'],
+                    check=True)
+                out[cell] = parse_pgm(dst.read_text())
+        else:
+            tiles = celceta_tiles(yp)
+            for cell in wanted:
+                src, dst = Path(tmp) / f'{cell}.gray', Path(tmp) / f'{cell}.pgm'
+                src.write_bytes(tiles[cell])
+                subprocess.run(
+                    ['magick', '-size', f'{YSC_TILE}x{YSC_TILE}', '-depth', '8', f'gray:{src}',
+                     *SMOOTH, f'pgm:{dst}'],
+                    check=True)
+                out[cell] = parse_pgm(dst.read_text())
     return out
+
+
+def celceta_tiles(yp):
+    """Celceta's runefont.itp: [alpha of tile n, YSC_TILE^2 bytes] by character."""
+    data = (yp.GAMES['celceta']['dir'] / 'system' / 'runefont.itp').read_bytes()
+    magic, w, h, colors = struct.unpack_from('<IIII', data, 0)
+    if magic != RUNEFONT_ITP:
+        raise ValueError('runefont.itp: unknown format')
+    palette, p = yp.freadp(data, 16)
+    pixels, _p = yp.freadp(data, p)
+    if len(palette) != colors * 4 or len(pixels) != w * h:
+        raise ValueError('runefont.itp: size mismatch')
+    alpha = bytes(palette[v * 4 + 3] for v in pixels)
+    size = YSC_TILE * YSC_TILE
+    return [alpha[i:i + size] for i in range(0, len(alpha), size)]
 
 
 def parse_pgm(text):
@@ -174,9 +225,11 @@ def dp(points):
 
 # --- Font ---------------------------------------------------------------------
 
-def build_glyphs(cells):
+def build_glyphs(cells, source):
     """[(advance, lsb, contours in font units)] by glyph id; 0 is .notdef."""
-    letters = [cells[c] for c in range(LETTER_FIRST, LETTER_FIRST + 26)]
+    cell_px, letter_cells = SOURCES[source]
+    unit = UPM / cell_px / UP       # font units per upscaled pixel
+    letters = [cells[c] for c in letter_cells]
     # The runes' lowest ink is the baseline.
     base = min(min(h - 1 - y for y, row in enumerate(rows) if any(row)) for _w, h, rows in letters)
     glyphs = [(UPM // 2, 0, [])]
@@ -186,9 +239,9 @@ def build_glyphs(cells):
         contours = [c for c in contours if len(c) >= 3]
         xs = [x for c in contours for x, _ in c]
         shift = SIDE - min(xs)
-        units = [[(round((x + shift) * UNIT), round((y - base) * UNIT)) for x, y in c] for c in contours]
-        advance = round((max(xs) - min(xs) + 2 * SIDE) * UNIT)
-        glyphs.append((advance, round(SIDE * UNIT), units))
+        units = [[(round((x + shift) * unit), round((y - base) * unit)) for x, y in c] for c in contours]
+        advance = round((max(xs) - min(xs) + 2 * SIDE) * unit)
+        glyphs.append((advance, round(SIDE * unit), units))
     return glyphs, {cell: i + 1 for i, cell in enumerate(sorted(cells))}
 
 
@@ -311,10 +364,13 @@ def woff(font):
 
 
 def main():
-    all_cells = read_cells(sorted({c for _f, chars in FONTS.values() for c in chars.values()}))
-    for name, (family, chars) in FONTS.items():
+    all_cells = {source: read_cells(source, sorted({c for _f, s, chars in FONTS.values()
+                                                    if s == source for c in chars.values()}))
+                 for source in SOURCES}
+    for name, (family, source, chars) in FONTS.items():
         # Every font has the a-z runes, whose lowest ink is the baseline.
-        glyphs, glyph_of = build_glyphs({c: all_cells[c] for c in set(chars.values())})
+        glyphs, glyph_of = build_glyphs({c: all_cells[source][c] for c in set(chars.values())},
+                                        source)
         char_to_glyph = {ord(ch): glyph_of[cell] for ch, cell in chars.items()}
         font = sfnt(font_tables(glyphs, char_to_glyph, family))
         Path(name).write_bytes(woff(font))
