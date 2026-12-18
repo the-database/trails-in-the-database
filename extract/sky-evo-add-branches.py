@@ -31,8 +31,7 @@ scenarios don't decompile (FC t0031, t0032); their menus stay untagged.
     scenario tables (NPCs, triggers, entry points), is followed.
   * A talk op reached by some but not all of the answers is tagged with them,
     unless the menu's function also reaches it from its start without going
-    through the menu. Menus with ◆/◇ (debug) answers are dropped (see
-    is_debug_menu in sky-evo-add-choices.py).
+    through the menu. Menus with ◆/◇ (developer) answers get no tags.
     Talk ops are matched to rows by their Japanese text, in order (rows sorted
     by where their text sits in the .bin); a talk op tagged by two different
     menus, or whose text is shared with another line that gets a different
@@ -46,9 +45,8 @@ jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html from
 script where game_id = N order by fname, row) to stdout` output. Output: SQL
 that replaces the game's rows, unchanged apart from the branch columns, the
 English HTML cleanup of sky-evo-add-choices.py's strip_trailers() (which
-needs the Vita msg/ folders, JP_MSG_DIR and EN_MSG_DIR), and without the Choice
-rows of debug menus (and, in SC, the 30 never-shown 「◆セリフ無し。」
-placeholder rows).
+needs the Vita msg/ folders, JP_MSG_DIR and EN_MSG_DIR). Developer content in
+the scripts (◆ menus, SC's 「◆セリフ無し。」 placeholder lines) is kept.
 
 usage: sky-evo-add-branches.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR JP_MSG_DIR EN_MSG_DIR
        DECOMPILED_DIR OUT.sql
@@ -439,36 +437,6 @@ def rebuild_groups(fname, rows, jb, eb, exclude, has_scenes):
     return [k[2] for k in keyed], groups, pos
 
 
-PLACEHOLDER_RE = re.compile(r'^◆セリフ無し。?$')
-
-
-def drop_placeholders(out_rows, stats, report):
-    """Drop the developer placeholder lines (「◆セリフ無し。」, "no line") the
-    old SC extractor kept. In the scenarios each one sits behind a Jump that
-    skips it, so the game never shows it (and EDDecompiler, which follows
-    the code, never outputs one). The file's later rows move up."""
-    out, by_file = [], collections.defaultdict(list)
-    for r in out_rows:
-        by_file[r['fname']].append(r)
-    for fname, rows in by_file.items():
-        drop = [r for r in rows if PLACEHOLDER_RE.match(r['jpn_search_text'] or '')
-                and PLACEHOLDER_RE.match(r['eng_search_text'] or '')]
-        if drop:
-            report.append('%s: dropped placeholder rows %s' % (fname, ', '.join(r['row'] for r in drop)))
-            stats['placeholder rows dropped'] += len(drop)
-            stats['rows tagged'] -= sum(1 for r in drop if r['branch_key'])
-            ids = {id(r) for r in drop}
-            rows = [r for r in rows if id(r) not in ids]
-            new_no = {r['row']: str(k + 1) for k, r in enumerate(rows)}
-            for r in rows:
-                r['row'] = new_no[r['row']]
-                if r['branch_key']:
-                    c, a = r['branch_key'].split(':')
-                    r['branch_key'] = '%s:%s' % (new_no[c], a)
-        out += rows
-    return out
-
-
 # ---------------------------------------------------------------- main
 
 def main(argv):
@@ -487,16 +455,6 @@ def main(argv):
     out_rows = []
     for fname in sorted(live):
         rows = [dict(r) for r in live[fname]]
-        # Choice rows of developer menus, which sky-evo-add-choices.py leaves
-        # out since it also drops ◆ menus. The file's later rows move up.
-        debug = [r for r in rows if is_choice(r) and
-                 ch.is_debug_menu([ch.html.unescape(a) for a in answers_of(r['jpn_html_text'])])]
-        if debug:
-            report.append('%s: dropped debug menu rows %s' % (fname, ', '.join(r['row'] for r in debug)))
-            stats['debug menu rows dropped'] += len(debug)
-            rows = [r for r in rows if all(r is not d for d in debug)]
-            for k, r in enumerate(rows):
-                r['row'] = str(k + 1)
         for r in rows:
             r['branch_key'] = r['eng_branch_text'] = r['jpn_branch_text'] = None
         out_rows += rows
@@ -565,6 +523,9 @@ def main(argv):
             if None in stmts:
                 report.append('%s row %s: menu not found in the decompile' % (fname, crow['row']))
                 stats['menus not found in the decompile'] += 1
+                continue
+            if ch.is_marked_menu([ch.html.unescape(x) for x in answers_of(crow['jpn_html_text'])]):
+                stats['developer menus (untagged)'] += 1
                 continue
             # talk ops the menu's function reaches without the menu
             entries = set()
@@ -641,7 +602,6 @@ def main(argv):
         tagged_menus = {crow_no for crow_no, _ in row_tag.values()}
         stats['menus with tagged rows'] += len(tagged_menus)
         stats['answers with tagged rows'] += len({(c, a) for c, ans in row_tag.values() for a in ans})
-    out_rows = drop_placeholders(out_rows, stats, report)
     with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
         f.write('delete from script where game_id = %s;\n' % game)
         f.write('insert into script (%s) values\n' % ', '.join(OUT_COLS))
