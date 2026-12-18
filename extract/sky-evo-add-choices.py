@@ -20,8 +20,8 @@ the current pick with ★) become one row. One-answer menus are kept: they are
 real (document viewers walk through a text one section at a time). Left out:
 menus the English patch leaves in Japanese (developer
 menus) except plain Yes/No ones, which are kept without English, and menus of
-◇ answers (developer flag setters). Menus of ◆ answers (developer
-battle-result overrides, translated by the patch) are kept.
+◇ answers (developer flag setters) or ◆ answers (developer battle-result
+overrides).
 
 Input: the live rows for one game as `copy (select * from script where
 game_id = N order by fname, row) to stdout` output. Output: SQL that replaces
@@ -381,16 +381,10 @@ YES_NO = {'【はい】', '【いいえ】', 'はい', 'いいえ'}
 
 
 def is_debug_menu(answers):
-    """Japanese answers marked ◇ (flags set to skip ahead): developer menus
-    the patch left untranslated. Menus of ◆ answers (a battle taken as won or
-    lost, e.g. SC c5317's 「◆勝った事にする」（使用セズ）, "DO NOT USE") are developer
-    menus too, shown only with a debug flag on, but they are in the game's
-    scripts and translated, so they are kept (see is_marked_menu)."""
-    return any(a.strip('\u3000 【').startswith('◇') for a in answers)
-
-
-def is_marked_menu(answers):
-    """Answers marked ◆ or ◇: developer menus, kept but never tagged."""
+    """Japanese answers marked ◇ (flags set to skip ahead) or ◆ (a battle
+    taken as won or lost, e.g. SC c5317's 「◆勝った事にする」（使用セズ）, "DO NOT
+    USE"): developer menus. The ◆ ones only show with a debug flag on (SC
+    0x200 bit 1, the 3rd 0x4A0 bit 3) that no scenario sets."""
     return any(a.strip('\u3000 【').startswith(('◇', '◆')) for a in answers)
 
 
@@ -465,7 +459,7 @@ def main(argv):
         if not rows and not jm:
             continue
         # Developer menus: ones the English patch left in Japanese, and ones
-        # whose answers are marked ◇ (see is_debug_menu).
+        # whose answers are marked ◇ or ◆ (see is_debug_menu).
         # A plain Yes/No the patch missed is kept, with no English.
         dev = [k for k, (_, a) in enumerate(em) if any(JAPANESE_RE.search(x) for x in a)
                and not set(norm(a)) <= YES_NO]
