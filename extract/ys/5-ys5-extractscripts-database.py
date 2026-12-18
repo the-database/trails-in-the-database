@@ -70,7 +70,10 @@ them:
   4. a chain's first message may still be where it was.
 
 The English splits a few long messages in two; the second follows the first,
-nothing points at it, and it is joined back. The opening's text is in the
+nothing points at it, and it is joined back. Where the English came out
+shorter than the space it had, the rest is filler: 0x00 bytes (spaces), then
+the message's last bytes and end code again; "the message after" one skips
+it. The opening's text is in the
 Japanese ROM in both languages (the English in a Latin font, codes 0x101-
 0x13A, just before the Japanese), and the translation left it alone, so the
 two are paired with each other.
@@ -80,6 +83,23 @@ pages; where both languages have the same windows and pages, a page is a row,
 else a window, else the whole message (later speakers inline). Fewer than 1%
 of messages have no English; they are kept as Japanese-only rows if they read
 as Japanese (the rest are stray bytes that parse as text).
+
+Branches: after a choice's answers come its tests, `1C fc0f kk addr` (if
+the answer is kk, go to addr); the answer no test names goes on after them.
+From where each answer goes, its path is read as the game would: jumps are
+followed (conditional ones both ways, 1E as a goto; past a choice whose
+tests name all its answers, nothing goes on), calls (15) are not, and a
+return (16), the message's end or a jump back to the question ends it. A
+row after the Choice row whose glyphs only some of the answers reach, the
+same ones for all of them, is tagged with the Choice row and those answers'
+places ("3:0,2", branch_key) and labels (eng/jpn_branch_text). Where a row
+is reached from two menus, the inner one (that the other's paths reach)
+counts; a row another menu's paths reach otherwise, or that the code can
+show without the menu (from a message it points at, up to a choice), is
+left untagged. Menus whose tests aren't all answer
+tests, with more than one untested answer, or whose English tests other
+answers than the Japanese, get no tags; nor do rows that are a whole window
+or message (the two languages' pages differ) spanning answers.
 
 Banks 1 and 2 (menus, saving, the alchemy help) are not read; the modules'
 own shop, sign, book and item-found text is.
@@ -121,6 +141,8 @@ CONTROL_ARGS = [0, 0, 3, 3, 3, 0, 3, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1,
 END, NEWLINE, WINDOW, WINDOW2, PAGE = 0x00, 0x01, 0x05, 0x0E, 0x0F
 OPEN, SPEAKER, CAPTION = 0x09, 0x0A, 0x0B
 CHOICE = 0x06
+CALL, RETURN, GOTO, ANSWER_TEST = 0x15, 0x16, 0x1E, 0x1C
+ANSWER = bytes.fromhex('fc0f')   # the variable a choice leaves its answer in
 CHOICE_SPEAKER = '\x00choice'   # a window of a choice's answers
 CHOICE_NAMES = ('Choice', '選択肢')
 CHOICE_HTML = '<div class="choices">{}</div>'
@@ -129,6 +151,10 @@ SMALL_MODE, BIG_MODE = 0x11, 0x12
 # Controls that name another message: where in their arguments.
 JUMPS = {0x15: 0, 0x1E: 0, 0x18: 2, 0x19: 2, 0x1C: 3, 0x1D: 3}
 MESSAGE_STARTS = rb'\x20[\x05\x07\x09\x0a\x0b\x10\x11\x12\x13]'
+# English space the translation left unused: 0x00s, then a copy of the
+# message's last bytes (at most FILLER_TAIL) and its end code.
+FILLER_RE = re.compile(rb'\x00{4,}')
+FILLER_TAIL = 16
 
 UNUSED = '□'
 # The 16x16 font, 16 glyphs a row. 0x7A is the ellipsis; 0x120 and 0x220 are
@@ -337,15 +363,20 @@ def modules(jp, en):
 
 # --- Text -------------------------------------------------------------------
 
-def parse_jp(d, s, latin=False):
+def parse_jp(d, s, latin=False, offsets=None):
     """(end, tokens, glyphs) of the Japanese message at s, or None; `latin`
-    reads its glyphs as LATIN_FONT."""
+    reads its glyphs as LATIN_FONT. A list `offsets` gets each token's offset."""
     i, tokens, glyphs, small = s, [], 0, False
     while i + 1 < len(d):
+        if offsets is not None:
+            offsets += [at] * (len(tokens) - len(offsets)) if tokens else []
+            at = i
         lo, hi = d[i], d[i + 1]
         i += 2
         if lo == 0x20:
             if hi == END:
+                if offsets is not None:
+                    offsets += [at] * (len(tokens) - len(offsets))
                 return i, tokens, glyphs
             if hi in (SPEAKER, CAPTION):
                 name = []
@@ -425,6 +456,8 @@ def control(d, i, code, tokens, small):
         tokens.append(('ch', ' '))
     elif code == CHOICE:
         tokens.append(('choice', d[i]))
+    elif code == RETURN:
+        tokens.append(('ret',))
     elif code == SMALL_MODE:
         small = True
     elif code == BIG_MODE:
@@ -458,16 +491,19 @@ def chains(j):
     return out
 
 
-def windows(tokens):
-    """Captions and windows: [speaker, [[line, ...] page, ...]]."""
+def windows(tokens, offsets=None):
+    """Captions and windows: [speaker, [[line, ...] page, ...]]; given the
+    tokens' offsets, also each window's [set of its glyphs' offsets, ...] by page."""
     caps, wins, cur = [], [], None
     left = 0                    # answers still to come in a choice
-    for tok in tokens:
+    for k, tok in enumerate(tokens):
         kind = tok[0]
+        at = offsets[k] if offsets else None
         if left:
             answers = cur[1][0]
             if kind == 'ch':
                 answers[-1] += tok[1]
+                cur[2][0].add(at)
                 continue
             if kind == 'nl':
                 if answers[-1].strip() and left > 1:
@@ -478,35 +514,37 @@ def windows(tokens):
                 continue
             left, cur = 0, None
         if kind == 'choice':
-            cur = [CHOICE_SPEAKER, [['']]]
+            cur = [CHOICE_SPEAKER, [['']], [set()]]
             wins.append(cur)
             left = tok[1]
             continue
         if kind == 'cap':
             caps.append(tok[1].strip())
         elif kind == 'spk':
-            cur = [tok[1].strip(), [['']]]
+            cur = [tok[1].strip(), [['']], [set()]]
             wins.append(cur)
         elif kind == 'win':
             if cur is None or any(line.strip() for page in cur[1] for line in page):
                 cur = None
         elif kind == 'page' and cur:
             cur[1].append([''])
+            cur[2].append(set())
         elif kind == 'nl' and cur:
             cur[1][-1].append('')
         elif kind == 'ch':
             if cur is None:
-                cur = ['', [['']]]
+                cur = ['', [['']], [set()]]
                 wins.append(cur)
             cur[1][-1][-1] += tok[1]
-    out = []
-    for spk, pages in wins:
-        pages = [p for p in ([WHITESPACE_RE.sub(' ', line).strip(' 　') for line in page] for page in pages)
-                 if any(p)]
-        pages = [[line for line in page if line] for page in pages]
-        if pages:
-            out.append((spk, pages))
-    return caps, out
+            cur[2][-1].add(at)
+    out, where = [], []
+    for spk, pages, places in wins:
+        kept = [(p, w) for p, w in zip(([WHITESPACE_RE.sub(' ', line).strip(' 　') for line in page]
+                                        for page in pages), places) if any(p)]
+        if kept:
+            out.append((spk, [[line for line in p if line] for p, _ in kept]))
+            where.append([w for _, w in kept])
+    return (caps, out, where) if offsets else (caps, out)
 
 
 def render(pages, as_html):
@@ -560,19 +598,23 @@ def flatten(wins):
     return first, pages
 
 
-def message_rows(jw, ew, stats):
-    """(jp speaker, jp pages, en speaker, en pages) rows of a message."""
+def message_rows(jw, ew, stats, where):
+    """(jp speaker, jp pages, en speaker, en pages, offsets of its Japanese
+    glyphs) rows of a message; `where` is windows()'s offsets of jw."""
+    def union(sets):
+        return set().union(*sets)
     if not ew or not jw:
         stats['one-language messages'] += bool(jw or ew)
-        return [(spk, pages, '', []) for spk, pages in jw] + [('', [], spk, pages) for spk, pages in ew]
+        return [(spk, pages, '', [], union(w)) for (spk, pages), w in zip(jw, where)] + \
+            [('', [], spk, pages, set()) for spk, pages in ew]
     if len(jw) == len(ew) and all(bool(a[0]) == bool(b[0]) for a, b in zip(jw, ew)):
         rows = []
-        for (js, jp), (es, ep) in zip(jw, ew):
+        for (js, jp), (es, ep), w in zip(jw, ew, where):
             if len(jp) == len(ep):
-                rows += [(js, [a], es, [b]) for a, b in zip(jp, ep)]
+                rows += [(js, [a], es, [b], c) for a, b, c in zip(jp, ep, w)]
             else:
                 stats['windows whose pages differ'] += 1
-                rows.append((js, jp, es, ep))
+                rows.append((js, jp, es, ep, union(w)))
         return rows
     # Where the windows differ, the stretches between choices are paired on
     # their own, if both languages have as many choices.
@@ -582,12 +624,12 @@ def message_rows(jw, ew, stats):
         rows = []
         for (j0, j1), (e0, e1) in zip(zip([-1] + jc, jc + [len(jw)]), zip([-1] + ec, ec + [len(ew)])):
             if jw[j0 + 1:j1] or ew[e0 + 1:e1]:
-                rows += message_rows(jw[j0 + 1:j1], ew[e0 + 1:e1], stats)
+                rows += message_rows(jw[j0 + 1:j1], ew[e0 + 1:e1], stats, where[j0 + 1:j1])
             if j1 < len(jw):
-                rows.append((CHOICE_SPEAKER, jw[j1][1], CHOICE_SPEAKER, ew[e1][1]))
+                rows.append((CHOICE_SPEAKER, jw[j1][1], CHOICE_SPEAKER, ew[e1][1], union(where[j1])))
         return rows
     stats['messages whose windows differ'] += 1
-    return [(*flatten(jw), *flatten(ew))]
+    return [(*flatten(jw), *flatten(ew), union(union(w) for w in where))]
 
 
 def jumps(tokens):
@@ -622,6 +664,16 @@ def pair_module(j, e, dte, stats):
     def speakers(tokens):
         return sum(tok[0] == 'spk' for tok in tokens)
 
+    def after(t):
+        """Where the English message after the one at t starts, past any filler."""
+        end = english(t)[0]
+        if filler := FILLER_RE.match(e, end):
+            stop = e.find(b'\x20\x00', filler.end())
+            tail = e[filler.end():stop]
+            if 0 <= stop and len(tail) <= FILLER_TAIL and e[end - 2 - len(tail):end - 2] == tail:
+                return stop + 2
+        return end
+
     def pair(s, t, method, check=False):
         r = english(t)
         if s in en or t in en.values() or not r:
@@ -632,13 +684,15 @@ def pair_module(j, e, dte, stats):
         return True
 
     # The code's pointers to a message point to its English at the same place.
+    pointed = set()
     for s in jp:
         word = (MODULE_BASE + s).to_bytes(2, 'little')
         for m in re.finditer(re.escape(word), j):
             p = m.start()
-            if not (in_text(p) or in_text(p + 1)) and \
-                    pair(s, int.from_bytes(e[p:p + 2], 'little') - MODULE_BASE, 'pointer'):
-                break
+            if not (in_text(p) or in_text(p + 1)):
+                pointed.add(s)
+                if pair(s, int.from_bytes(e[p:p + 2], 'little') - MODULE_BASE, 'pointer'):
+                    break
     # Then the messages' own jumps, and the next message in a chain; last, a
     # chain's first message at its own place.
     while True:
@@ -653,7 +707,7 @@ def pair_module(j, e, dte, stats):
         for chain in chs:
             for (a, *_), (b, *_) in zip(chain, chain[1:]):
                 if a in en and b not in en:
-                    found |= pair(b, english(en[a])[0], 'order', check=True)
+                    found |= pair(b, after(en[a]), 'order', check=True)
         if not found:
             for chain in chs:
                 s = chain[0][0]
@@ -668,11 +722,11 @@ def pair_module(j, e, dte, stats):
     taken = set(en.values())
     for s, t in sorted(en.items()):
         want = [bool(spk) for spk, _ in windows(jp[s][1])[1]]
-        end, more, ends = english(t)[0], etokens[s], []
+        end, more, ends = after(t), etokens[s], []
         while len(windows(more)[1]) < len(want) and end not in taken and (r := english(end)):
             more = more + [('win',)] + r[1]
             ends.append(end)
-            end = r[0]
+            end = after(end)
         if ends and [bool(spk) for spk, _ in windows(more)[1]] == want:
             etokens[s] = more
             taken.update(ends)
@@ -690,7 +744,9 @@ def pair_module(j, e, dte, stats):
         for s, end, tokens, glyphs in chain:
             if s in skip:
                 continue
-            jcaps, jw = windows(tokens)
+            offsets = []
+            parse_jp(j, s, offsets=offsets)
+            jcaps, jw, where = windows(tokens, offsets)
             ecaps, ew = windows(etokens[s]) if s in etokens else ([], [])
             if s in etokens:
                 stats[f'paired by {how[s]}'] += 1
@@ -704,9 +760,137 @@ def pair_module(j, e, dte, stats):
                 caps += zip(jcaps, ecaps)
             else:
                 caps += [(c, '') for c in jcaps]
-            for r in message_rows(jw, ew, stats):
-                rows.append((scene, *r))
-    return rows, caps
+            for r in message_rows(jw, ew, stats, where):
+                rows.append((scene, *r, s))
+    english_tests = {s: answer_tests(tokens) for s, tokens in etokens.items()}
+    return rows, caps, branch_tags(j, rows, english_tests, pointed, stats)
+
+
+def answer_tests(tokens):
+    """The answers a message's 1C jumps test, for each of its choices: [set]."""
+    out = []
+    for tok in tokens:
+        if tok[0] == 'choice':
+            out.append(set())
+        elif tok[0] == 'jump' and out and tok[2][0] == ANSWER_TEST and tok[2][1][:2] == ANSWER:
+            out[-1].add(tok[2][1][2])
+    return out
+
+
+def branch_tags(j, rows, english_tests, pointed, stats):
+    """{row index: (Choice row index, [answer indexes])} of a module's rows
+    that follow some of a menu's answers; `pointed` are the messages the code
+    points at."""
+    cache = {}
+
+    def parsed(s):
+        """(tokens, offsets) of the message (or its rest) at s, or None."""
+        if s not in cache:
+            offsets = []
+            r = parse_jp(j, s, offsets=offsets) if 0 <= s < len(j) else None
+            cache[s] = (r[1], offsets) if r else None
+        return cache[s]
+
+    def reach(starts, lo=-1, hi=-1, to_choice=False):
+        """Offsets of the glyphs paths from starts show, until they end, go
+        back into lo..hi (the menu's message up to the choice) or, with
+        `to_choice`, reach a choice."""
+        seen, out, todo = set(), set(), list(starts)
+        while todo:
+            s = todo.pop()
+            if s in seen or not (p := parsed(s)):
+                continue
+            seen.add(s)
+            choice = None       # [answers, those tested so far, past the answers] of a choice
+            for tok, at in zip(*p):
+                if lo <= at <= hi or tok[0] == 'ret' or to_choice and tok[0] == 'choice':
+                    break
+                if choice and tok[0] not in ('ch', 'nl'):
+                    choice[2] = True
+                if tok[0] == 'ch':
+                    out.add(at)
+                    if choice and choice[2]:
+                        choice = None
+                elif tok[0] == 'choice':
+                    choice = [tok[1], set(), False]
+                elif tok[0] == 'jump' and tok[2][0] != CALL:
+                    todo.append(tok[1])
+                    if tok[2][0] == GOTO:
+                        break
+                    if choice and tok[2][0] == ANSWER_TEST and tok[2][1][:2] == ANSWER:
+                        choice[1].add(tok[2][1][2])
+                        if choice[1] >= set(range(choice[0])):
+                            break       # every answer has gone
+        return out
+
+    menus = {}     # Choice row index -> {answer: offsets reached}
+    for ci, row in enumerate(rows):
+        if row[1] != CHOICE_SPEAKER or not row[5]:
+            continue
+        stats['branch menus'] += 1
+        s = row[6]
+        tokens, offsets = parsed(s)
+        first, last = min(row[5]), max(row[5])
+        k = max(i for i, (tok, at) in enumerate(zip(tokens, offsets)) if tok[0] == 'choice' and at < first)
+        n, choice_at = tokens[k][1], offsets[k]
+        answers = [line for page in row[2] for line in page]
+        i = offsets.index(last) + 1
+        tests, other = {}, False
+        while i < len(tokens) and tokens[i][0] in ('jump', 'nl', 'spk', 'win', 'page'):
+            tok = tokens[i]
+            if tok[0] == 'jump':
+                if tok[2][0] == ANSWER_TEST and tok[2][1][:2] == ANSWER:
+                    tests.setdefault(tok[2][1][2], tok[1])
+                else:
+                    other = True
+            i += 1
+        untested = [a for a in range(n) if a not in tests]
+        english = english_tests.get(s)
+        nth = sum(tok[0] == 'choice' for tok in tokens[:k])
+        if not tests or other or len(untested) > 1 or len(answers) != n or set(tests) - set(range(n)):
+            stats['branch menus left untagged (tests)'] += 1
+            continue
+        if english is not None and (nth >= len(english) or english[nth] != set(tests)):
+            stats['branch disagreements'] += 1
+            continue
+        starts = dict(tests)
+        if untested:
+            if i >= len(tokens):
+                stats['branch menus left untagged (tests)'] += 1
+                continue
+            starts[untested[0]] = offsets[i]
+        menus[ci] = {a: reach([t], s, choice_at) for a, t in starts.items()}
+
+    claims = collections.defaultdict(list)
+    for ci, paths in menus.items():
+        n = len(paths)
+        for ri in range(ci + 1, len(rows)):
+            glyphs = rows[ri][5]
+            if not glyphs or rows[ri][1] == CHOICE_SPEAKER:
+                continue
+            by = {frozenset(a for a, got in paths.items() if at in got) for at in glyphs}
+            if len(by) == 1 and 0 < len(answers := next(iter(by))) < n:
+                claims[ri].append((ci, sorted(answers)))
+            elif len(by) > 1 and any(len(a) < n for a in by) and any(by):
+                stats['branch rows spanning answers'] += 1
+
+    def inside(ci, outer):
+        """Whether menu ci's answers are on one of menu outer's paths."""
+        return rows[ci][5] <= set().union(*menus[outer].values())
+
+    shown = reach(pointed, to_choice=True)
+    out = {}
+    for ri, found in claims.items():
+        inner = [c for c in found if all(c[0] == o[0] or inside(c[0], o[0]) for o in found)]
+        glyphs = rows[ri][5]
+        if len(inner) != 1 or any(c != inner[0][0] and not inside(inner[0][0], c) and
+                                  glyphs & set().union(*paths.values()) for c, paths in menus.items()):
+            stats['branch rows several menus lead to'] += 1
+        elif glyphs & shown:
+            stats['branch rows the code shows without the menu'] += 1
+        else:
+            out[ri] = inner[0]
+    return out
 
 
 def sql(s):
@@ -724,19 +908,26 @@ def main():
     rows, places, speakers = [], {}, collections.Counter()
     for fname, j, e in modules(jp, en):
         stats['modules'] += 1
-        mod_rows, caps = pair_module(j, e, dte, stats)
+        mod_rows, caps, tags = pair_module(j, e, dte, stats)
         row = 0
-        for scene, js, jpages, es, epages in mod_rows:
+        for k, (scene, js, jpages, es, epages, _glyphs, _s) in enumerate(mod_rows):
             row += 1
+            branch = (None, None, None)
+            if k in tags:
+                ci, idx = tags[k]
+                labels = [[html.escape(a, quote=False) for page in mod_rows[ci][p] for a in page] for p in (4, 2)]
+                branch = (f'{ci + 1}:{",".join(map(str, idx))}',
+                          *(' / '.join(ans[i] for i in idx) if ans else None for ans in labels))
+                stats['branch rows'] += 1
             if CHOICE_SPEAKER in (js, es):
                 stats['choices'] += 1
                 stats['answers'] += max(sum(map(len, jpages)), sum(map(len, epages)))
                 es, js = CHOICE_NAMES
                 rows.append((GAME_ID, fname, scene, row, es, choice(epages, False), choice(epages, True),
-                             js, choice(jpages, False), choice(jpages, True), '', ''))
+                             js, choice(jpages, False), choice(jpages, True), '', '', *branch))
             else:
                 rows.append((GAME_ID, fname, scene, row, es, render(epages, False), render(epages, True),
-                             js, render(jpages, False), render(jpages, True), '', ''))
+                             js, render(jpages, False), render(jpages, True), '', '', *branch))
             speakers[(es, js)] += 1
         if row:
             stats['files'] += 1
@@ -747,14 +938,19 @@ def main():
             places[fname] = max(named, key=lambda c: (counts[c], -named.index(c)))
 
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
-            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html')
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+            'branch_key, eng_branch_text, jpn_branch_text')
+
+    def value(v):
+        return 'null' if v is None else sql(v)
+
     out = [f'delete from script where game_id = {GAME_ID};\n']
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
         stats['no speaker'] += not (r[4] or r[7])
         stats['leftover markup'] += bool(re.search(r'[\x00-\x1f□]|\[[0-9a-f]+\]', r[5] + r[8]))
-        out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
+        out.append(f'insert into script ({cols}) values\n({",".join(value(v) for v in r)});\n')
     Path('ys5.sql').write_text(''.join(out), encoding='utf-8')
     place_sql = [f'delete from file where game_id = {GAME_ID};\n']
     for fname, (jpn, eng) in sorted(places.items()):
@@ -781,6 +977,12 @@ def main():
           f'{stats["messages whose windows differ"]}; leftover markup: {stats["leftover markup"]}',
           file=err)
     print(f'choices: {stats["choices"]} rows, {stats["answers"]} answers', file=err)
+    print(f'branches: {stats["branch rows"]} rows tagged; of {stats["branch menus"]} menus, '
+          f'{stats["branch menus left untagged (tests)"]} left untagged (other tests, several untested '
+          f'answers), {stats["branch disagreements"]} English/Japanese disagreements; left untagged: '
+          f'{stats["branch rows spanning answers"]} rows spanning answers, '
+          f'{stats["branch rows several menus lead to"]} rows several menus lead to, '
+          f'{stats["branch rows the code shows without the menu"]} the code shows without the menu', file=err)
     print('top speakers: ' + ', '.join(f'{e or "-"}/{j or "-"} {n}' for (e, j), n in speakers.most_common(12)),
           file=err)
     print(f'{time.time() - started:.1f}s', file=err)

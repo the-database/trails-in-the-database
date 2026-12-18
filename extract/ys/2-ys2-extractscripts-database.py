@@ -46,6 +46,19 @@ conversation. Roo speech (#R#) is in the Roo runes, with 1 for a space; the
 site sets it in them (ys-roo-font.py's ys2-roo.woff) and shows the letters
 when it is clicked (ROO_HTML).
 
+Branches: an answer's 0x2000 field is the script it runs. The lines that
+script shows (and their later pages) follow that answer, when no other
+script shows them and the script doesn't lead back (through its own menus'
+answers) to the menu's script. A line some of a menu's answers lead to, not
+all, is tagged with that menu's Choice row and those answers' places in it
+("3:0,2", branch_key) and their labels (eng/jpn_branch_text), when the
+Choice row is above it in the same file. A line several menus lead to is
+tagged only when they ask the same question and it follows answers with the
+same labels in each (the game repeats a menu, with answers added or dropped,
+for later in the story; each copy's "Ys" runs the same script), with the
+nearest such menu above it. English and Japanese are worked out apart and a line is
+tagged only when they agree.
+
 The two languages' message calls are in the same order, so they pair
 records; the records between two such pairs are aligned by their headers,
 and where those don't match a record gets a row in its language only (the
@@ -230,6 +243,55 @@ def menus(scripts, recs):
     return out
 
 
+def answer_script(rec):
+    """The script an answer record runs (its 0x2000 field), or None."""
+    flags = struct.unpack_from('<H', rec, 2)[0]
+    if not flags & FLAG_ID:
+        return None
+    return struct.unpack_from('<H', rec, 4 + 2 * bool(flags & FLAG_LINK) + 2 * bool(flags & FLAG_CHOICE))[0] or None
+
+
+def branch_claims(scripts, recs, menu_of, calls):
+    """{record: {(menu's question, its answers in order): frozenset of the
+    positions whose scripts show it}}, for records only answers' scripts show."""
+    groups = collections.defaultdict(dict)
+    for a, (menu, pos) in menu_of.items():
+        groups[menu][pos] = a
+    leads_to = collections.defaultdict(set)     # script -> scripts its menus' answers run
+    for (s, _), answers in groups.items():
+        leads_to[s].update(t for t in map(lambda a: answer_script(recs[a]), answers.values()) if t)
+
+    def reaches(t, s):
+        seen, todo = set(), [t]
+        while todo:
+            k = todo.pop()
+            if k == s:
+                return True
+            if k not in seen:
+                seen.add(k)
+                todo.extend(leads_to[k])
+        return False
+
+    shown_by = collections.defaultdict(set)
+    for s, _, r in calls:
+        shown_by[r].add(s)
+    by_script = collections.defaultdict(set)
+    for r, ss in shown_by.items():
+        for s in ss:
+            by_script[s].add(r)
+    claims = collections.defaultdict(lambda: collections.defaultdict(set))
+    for (s, off), answers in groups.items():
+        order = (struct.unpack_from('<H', scripts[s], off + 4)[0], tuple(answers[p] for p in sorted(answers)))
+        for p, a in answers.items():
+            t = answer_script(recs[a])
+            if t is None or t >= len(scripts) or reaches(t, s):
+                continue
+            for r in by_script[t]:
+                if shown_by[r] == {t}:
+                    claims[r][order].add(p)
+    return {r: {m: frozenset(p) for m, p in c.items()} for r, c in claims.items()}
+
+
 def va_to_offset(data, va):
     pe = struct.unpack_from('<I', data, 0x3C)[0]
     n_sections, opt_size = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
@@ -352,9 +414,12 @@ def main():
     err = sys.stderr
     en_data, jp_data = decrypt(EN_LIBRE), decrypt(JP_LIBRE)
     en_recs, jp_recs = section(en_data, TEXTS), section(jp_data, TEXTS)
-    en_calls = message_calls(section(en_data, SCRIPTS), len(en_recs))
-    jp_calls = message_calls(section(jp_data, SCRIPTS), len(jp_recs))
-    en_menus, jp_menus = menus(section(en_data, SCRIPTS), en_recs), menus(section(jp_data, SCRIPTS), jp_recs)
+    en_scripts, jp_scripts = section(en_data, SCRIPTS), section(jp_data, SCRIPTS)
+    en_calls = message_calls(en_scripts, len(en_recs))
+    jp_calls = message_calls(jp_scripts, len(jp_recs))
+    en_menus, jp_menus = menus(en_scripts, en_recs), menus(jp_scripts, jp_recs)
+    en_claims = branch_claims(en_scripts, en_recs, en_menus, en_calls)
+    jp_claims = branch_claims(jp_scripts, jp_recs, jp_menus, jp_calls)
     names = actor_names(EN_EXE)
 
     def first_call(calls):
@@ -390,6 +455,25 @@ def main():
     stats = collections.Counter()
     pairs = pair(en_recs, jp_recs, en_calls, jp_calls)
     en_chain, jp_chain = chains(en_recs), chains(jp_recs)
+    jp_to_en = {j: e for e, j in pairs if e is not None and j is not None}
+
+    def branch_of(e, j):
+        """{menu's English answers: positions} both languages agree on, or None."""
+        en_c = en_claims.get(en_chain.get(e, (e, 0))[0]) if e is not None else None
+        jp_c = jp_claims.get(jp_chain.get(j, (j, 0))[0]) if j is not None else None
+        if jp_c is not None:
+            mapped = {}
+            for (question, menu), places in jp_c.items():
+                en_menu = tuple(jp_to_en.get(a) for a in menu)
+                if None in en_menu or jp_to_en.get(question) is None:
+                    stats['branch disagreements'] += 1
+                    return None
+                mapped[jp_to_en[question], en_menu] = places
+            jp_c = mapped
+        if e is not None and j is not None and (en_c or None) != (jp_c or None):
+            stats['branch disagreements'] += 1
+            return None
+        return en_c if e is not None else jp_c
 
     def shown(e, j):
         """(script, actor) of the message call showing this record's first page, or None."""
@@ -474,16 +558,20 @@ def main():
             return ('jp',) + jp_menus[j][:1], jp_menus[j][1]
         return None
 
+    choices = collections.defaultdict(list)   # fname -> [(row, English answers, labels)]
+
     def choice_row(fname, row, answers):
         en = [render(clean_lines(en_text(e)), False) for _p, e, _j in answers if e is not None]
         jp = [render(clean_lines(jp_text(j)), False) for _p, _e, j in answers if j is not None]
         stats['menus'] += 1
         stats['answers'] += len(answers)
+        if all(e is not None and j is not None for _p, e, j in answers):
+            choices[fname].append((row, [e for _p, e, _j in answers], en, jp))
         return (GAME_ID, fname, 1, row, CHOICE_NAMES[0], ' / '.join(en),
                 CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in en)), CHOICE_NAMES[1],
                 ' / '.join(jp), CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in jp)), '', '', '')
 
-    rows, places = [], {}
+    rows, places, row_branches = [], {}, []
     for fname, lead, lines in files:
         row = 0
         menu_key, answers = None, []
@@ -492,6 +580,7 @@ def main():
             if answers and (found is None or found[0] != menu_key):
                 row += 1
                 rows.append(choice_row(fname, row, sorted(answers)))
+                row_branches.append(None)
                 answers = []
             if found is not None:
                 menu_key = found[0]
@@ -513,6 +602,7 @@ def main():
                          render(jp_lines, True), '', portrait(actor, 'cp'), portrait(actor, 'ch')))
             stats['Complete portraits'] += bool(rows[-1][-2])
             stats['Chronicles portraits'] += bool(rows[-1][-1])
+            row_branches.append(branch_of(e, j))
         if row:
             stats['files'] += 1
             if lead is REACTIONS:
@@ -520,15 +610,46 @@ def main():
             elif lead is not None:
                 places[fname] = (name(lead, 'en'), name(lead, 'ja'))
 
+    def labels(menu):
+        return tuple(render(clean_lines(en_text(a)), False) for a in menu)
+
+    def asked(question):
+        return render(clean_lines(en_text(question)), False)
+
+    def branch_columns(fname, row, claim):
+        """(branch_key, eng_branch_text, jpn_branch_text) of a row."""
+        if not claim:
+            return None, None, None
+        if len({(asked(q), tuple(sorted(labels(m)[x] for x in p))) for (q, m), p in claim.items()}) != 1:
+            stats['branch rows several menus lead to'] += 1
+            return None, None, None
+        for choice, ids, en, jp in sorted(choices[fname], reverse=True):
+            if choice > row:
+                continue
+            for (_q, menu), places in claim.items():
+                if sorted(ids) == sorted(menu) and len(places) < len(menu):
+                    idx = sorted(ids.index(menu[p]) for p in places)
+                    stats['branch rows'] += 1
+                    return (f'{choice}:{",".join(map(str, idx))}', ' / '.join(en[i] for i in idx),
+                            ' / '.join(jp[i] for i in idx))
+        stats['branch rows with no Choice row above in the file'] += 1
+        return None, None, None
+
+    rows = [r + branch_columns(r[1], r[3], claim) for r, claim in zip(rows, row_branches)]
     cols = ('game_id, fname, scene, row, eng_chr_name, eng_search_text, eng_html_text, '
-            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html')
+            'jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, evo_icon_html, '
+            'branch_key, eng_branch_text, jpn_branch_text')
+
+    def value(v):
+        return 'null' if v is None else sql(v)
+
     out = [f'delete from script where game_id = {GAME_ID};\n']
     for r in rows:
         stats['no English'] += not r[5]
         stats['no Japanese'] += not r[8]
         stats['no speaker'] += not r[4]
         stats['leftover markup'] += bool(re.search(r'#[A-Za-z]\d*#|[\x00-\x09\x0b-\x1f]', r[5] + r[8]))
-        out.append(f'insert into script ({cols}) values\n({",".join(sql(v) for v in r)});\n')
+        out.append(f'insert into script ({cols}) values\n({",".join(value(v) for v in r)});\n')
     Path('ys2.sql').write_text(''.join(out), encoding='utf-8')
     place_sql = [f'delete from file where game_id = {GAME_ID};\n']
     for fname, (eng, jpn) in sorted(places.items()):
@@ -552,6 +673,10 @@ def main():
           f'speaker mismatches: {stats["speaker mismatch"]}; leftover markup: {stats["leftover markup"]}',
           file=err)
     print(f'choices: {stats["menus"]} menus, {stats["answers"]} answers', file=err)
+    print(f'branches: {stats["branch rows"]} rows tagged; {stats["branch disagreements"]} English/Japanese '
+          f'disagreements; left untagged: {stats["branch rows several menus lead to"]} rows several menus '
+          f'lead to, {stats["branch rows with no Choice row above in the file"]} with no Choice row above '
+          'in the file', file=err)
     print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
           f'{stats["Chronicles portraits"]} Chronicles', file=err)
 
