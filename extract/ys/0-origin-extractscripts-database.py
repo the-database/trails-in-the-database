@@ -48,9 +48,12 @@ then all its rows are the answer's when nothing else could run that script:
 no other menu, no other instruction or script, nothing in the map data or
 the program names it (answer_files). Their key names the menu's file too
 ("s_0110_menuadonis/1:0"), and so do the rows of a script only such a script
-runs. The map data and the program are read from the install (GAME_DIR, as
-ys-portraits.py does); without it those rows stay untagged. English and
-Japanese are followed apart, and a line is tagged only when both agree.
+runs. A menu shown in several places of its script (one per story state)
+counts as one, its first Choice row, when every copy has the same question
+and the same answers run the script. The map data and the program are read
+from the install (GAME_DIR, as ys-portraits.py does); without it those rows
+stay untagged. English and Japanese are followed apart, and a line is tagged
+only when both agree.
 Place names exist only in the English program, so there are none.
 
 Window_Msg's face argument (-1 for none) picks the portrait: an animation
@@ -103,6 +106,7 @@ MENU_SLOT = 'MENU'                  # the speaker slot of a choice's row
 CHOICE_NAME = ('Choice', '選択肢')    # a choice row's speaker, English and Japanese
 CHOICE_HTML = '<div class="choices">{}</div>'
 CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
+CHOICE_TITLE_RE = re.compile('<div class="choices-title">(.*?)</div>')
 # flow()'s ops: calls that leave the flags alone, and those that can't be part
 # of a condition; functions that only show or wait, and tests.
 KEEP_OPS = ('msg', 'safe', 'test', 'cond')
@@ -586,9 +590,11 @@ def outside_names(game_dir, archives, program):
 
 def answer_files(scripts, tables, outside, stats):
     """{(folder, script) of an answer's own script: (folder, script) of the
-    menu's, then {language: (offset of its Menu_Select, answer places)}} for
-    scripts only one menu runs, and only through its answers, or only a
-    script so tagged runs (then the value is that script's).
+    menu's, then {language: [(offset of its Menu_Select, answer places)]}}
+    for scripts only one menu runs, and only through its answers, or only a
+    script so tagged runs (then the value is that script's). The menu may be
+    shown in several places of its script (copies, a list of them here);
+    tag_answer_files checks that they are copies.
 
     scripts is {language: {(folder, script): (flow, uses)}}, uses being
     (instruction index, lower-case script name it names); tables is
@@ -653,13 +659,14 @@ def answer_files(scripts, tables, outside, stats):
             continue
         by_menu = menu_uses.get(key, {})
         menus = {lang: list(m.items()) for lang, m in by_menu.items()}
-        if by_menu and len(namers) == 1 and not other_uses[key] \
-                and all(len(m) == 1 for m in menus.values()) and set(menus) == set(scripts):
-            (menu_script, _), _ = menus['en'][0]
-            if all(m[0][0][0] == menu_script and m[0][1] for m in menus.values()) \
-                    and namers == {(folder, menu_script)}:
+        if by_menu and len(namers) == 1 and not other_uses[key] and set(menus) == set(scripts):
+            menu_scripts = {s for m in menus.values() for (s, _), _ in m}
+            menu_script = next(iter(menu_scripts))
+            if len(menu_scripts) == 1 and namers == {(folder, menu_script)} \
+                    and all(places for m in menus.values() for _, places in m):
                 out[key] = ((folder, menu_script),
-                            {lang: (m[0][0][1], m[0][1]) for lang, m in menus.items()})
+                            {lang: sorted((sel, places) for (_, sel), places in m)
+                             for lang, m in menus.items()})
                 continue
         if by_menu:
             stats['answer scripts named by more than one menu or otherwise'] += 1
@@ -685,16 +692,40 @@ def answer_files(scripts, tables, outside, stats):
 
 def tag_answer_files(rows, tags, fname_of, choice_at, stats):
     """Tag the rows of each answer's own script (answer_files) that have no
-    tag of their own: the key names the menu's script and Choice row."""
+    tag of their own: the key names the menu's script and Choice row. A menu
+    shown in several places of its script counts as one, the first Choice
+    row, when in each language every copy has the same title and the same
+    answers (places and labels) run the script; otherwise none is tagged."""
     at = collections.defaultdict(list)
     for k, r in enumerate(rows):
         at[r[1]].append(k)
+    html = {(r[1], r[3]): (r[6], r[9]) for r in rows if r[4] == CHOICE_NAME[0]}
     for key, (menu, sides) in tags.items():
         fname, menu_fname = fname_of(*key), fname_of(*menu)
         if fname not in at or menu_fname not in choice_at:
             continue
-        claims = [(sides[lang][0], sides[lang][1]) for lang in ('en', 'ja')]
-        ends = [(c, choice_at[menu_fname].get((lang, c[0]))) for lang, c in zip(('en', 'ja'), claims)]
+        ends = []
+        for n, lang in enumerate(('en', 'ja')):
+            copies = [(choice_at[menu_fname].get((lang, sel)), (sel, places))
+                      for sel, places in sides[lang]]
+            if any(c is None for c, _ in copies):
+                stats['answer scripts of menus with no Choice row'] += n == 0
+                ends = [None]
+                break
+
+            def looks(choice, places, n=n):
+                title = CHOICE_TITLE_RE.search(html[menu_fname, choice[0]][n])
+                shown = [choice[1][p] for p in sorted(places)]
+                return (title and title.group(1), tuple(places), tuple(shown),
+                        tuple(choice[2][p] if p is not None and choice[2] else None for p in shown))
+            if len({looks(c, places) for c, (_, places) in copies}) > 1:
+                break
+            choice, claim = min(copies, key=lambda c: c[0][0])
+            ends.append((claim, choice))
+        if len(ends) < 2:
+            stats['answer scripts whose menus are not copies'] += ends != [None]
+            continue
+        stats['answer scripts of a menu shown in several places'] += len(sides['en']) > 1
         tagged = 0
         for k in at[fname]:
             r = rows[k]
@@ -953,7 +984,9 @@ def main():
           f'{stats["answer scripts with rows tagged"]} scripts; left untagged: '
           f'{stats["answer scripts named by more than one menu or otherwise"]} named by more than one '
           f'menu or otherwise, {stats["answer scripts named by map data or the program"]} by map data '
-          f'or the program', file=err)
+          f'or the program, {stats["answer scripts whose menus are not copies"]} by a menu shown in '
+          f'several places that differ; {stats["answer scripts of a menu shown in several places"]} '
+          f'tagged with the first of its copies', file=err)
 
 
 if __name__ == '__main__':
