@@ -1015,6 +1015,34 @@ def _evaluate(terms, regs):
     return st[0] if len(st) == 1 else None
 
 
+def _flag_test(node):
+    """((a, b), want) for a Jc condition that only tests one scenario flag
+    (scpexpr(EXPR_TEST_SCENA_FLAGS, MakeScenarioFlags(a, b)), optionally
+    EXPR_EQUZ): the jump is NOT taken when the flag is `want`. None for any
+    other condition."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    ops = []
+    for e in elts:
+        if not (isinstance(e, ast.Call) and _call_name(e) == 'scpexpr' and e.args
+                and isinstance(e.args[0], ast.Name)):
+            return None
+        ops.append(e)
+    names = [e.args[0].id for e in ops]
+    if names not in (['EXPR_TEST_SCENA_FLAGS', 'EXPR_END'],
+                     ['EXPR_TEST_SCENA_FLAGS', 'EXPR_EQUZ', 'EXPR_END']):
+        return None
+    mk = ops[0].args[1] if len(ops[0].args) > 1 else None
+    if not (isinstance(mk, ast.Call) and _call_name(mk) == 'MakeScenarioFlags'):
+        return None
+    flag = tuple(_int_args(mk))
+    if len(flag) != 2 or not all(isinstance(x, int) for x in flag):
+        return None
+    return flag, len(names) == 2
+
+
+FLAG_STATE_LIMIT = 20000    # most states flag_values() follows for one menu
+
+
 def _int_args(call):
     return [_const_value(a) for a in call.args]
 
@@ -1250,6 +1278,92 @@ class _BranchGame:
         return out
 
 
+    def flag_values(self, stem, fn_entry, start, show):
+        """{value: set of item texts} of a MenuCmd menu, like built_values()
+        but following the function's scenario flags (cleared, set, tested)
+        from its entry, around its loops and through the answers: so a menu
+        whose items unlock one by one (m9082's questions for Arios, each
+        shown once the one before it was asked) maps each answer value to
+        one item. Flags not set or cleared in the function are unknown and
+        both outcomes of their tests are followed; a Call or Event makes
+        every flag unknown. None if it can't be followed."""
+        fl = self.flows[stem]
+        out = {}
+        seen = set()
+        # (statement, known flags, items built so far or None, result
+        # registers, answer value pending until MenuEnd)
+        stack = [(fn_entry + 1, (), None, (), None)]
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if len(seen) > FLAG_STATE_LIMIT:
+                return None
+            i, flags, items, regs, pend = state
+            if i >= len(fl.ops) or i in fl.boundary:
+                continue
+            op, c = fl.ops[i]
+            fd = dict(flags)
+            if i == start:
+                items = ()
+            if i == show:
+                if items is None:
+                    return None
+                for v, text in enumerate(items):
+                    out.setdefault(v, set()).add(text)
+                nexts = [(j, flags, None, (), v) for v in range(len(items)) for j in fl.succ(i, {})]
+                stack.extend(nexts)
+                continue
+            if items is not None:
+                if op == 'Menu' or (i in fl.menu_starts and i != start):
+                    return None
+                if op in ('Call', 'Event'):
+                    return None
+                if op == 'MenuCmd':
+                    a = _int_args(c)
+                    if a and a[0] == 1:
+                        if len(a) < 3 or not isinstance(a[2], str):
+                            return None
+                        items = items + (a[2].strip(' \u3000\x01').lstrip('\u2605').strip(' \u3000'),)
+                        if len(items) > BUILD_LIMIT:
+                            return None
+            if op in ('SetScenarioFlags', 'ClearScenarioFlags'):
+                a = tuple(_int_args(c))
+                if len(a) == 2 and all(isinstance(x, int) for x in a):
+                    fd[a] = op == 'SetScenarioFlags'
+                else:
+                    fd = {}
+            elif op in ('Call', 'Event'):
+                fd = {}
+            rd = dict(regs)
+            if op == 'MenuEnd' and pend is not None:
+                r = _const_value(c.args[0]) if c.args else None
+                rd = {r: pend} if isinstance(r, int) else {}
+                pend = None
+            elif op not in KEEPS_RESULT:
+                rd = {}
+            test = _flag_test(c.args[0]) if op == 'Jc' and c.args else None
+            if test is not None:
+                flag, want = test
+                t = fl.labels.get(_const_value(c.args[1]))
+                # falling through means the flag is `want`, jumping that
+                # it isn't; each way is taken unless the flag is known
+                # to be the other
+                outs = []
+                if fd.get(flag) in (None, want) and i + 1 < len(fl.ops):
+                    outs.append((i + 1, want))
+                if fd.get(flag) in (None, not want) and t is not None:
+                    outs.append((t, not want))
+                for j, value in outs:
+                    nd = dict(fd)
+                    nd[flag] = value
+                    stack.append((j, tuple(sorted(nd.items())), items, tuple(sorted(rd.items())), pend))
+                continue
+            for j in fl.succ(i, dict(regs)):
+                stack.append((j, tuple(sorted(fd.items())), items, tuple(sorted(rd.items())), pend))
+        return out
+
 def _display_index(answers):
     """Answer list position -> index among the answers the Choice row shows."""
     out, k = {}, 0
@@ -1279,6 +1393,14 @@ def branch_tags(parsed):
                 built = game.built_values(stem, m['start'], m['show'])
                 if built is None:
                     continue
+                if any(len(t) > 1 for t in built.values()):
+                    # an answer value that can be more than one item: see
+                    # whether the function's flags rule the others out
+                    fn_entry = max((e for e in fl.entry.values() if e < m['start']), default=None)
+                    by_flags = game.flag_values(stem, fn_entry, m['start'], m['show']) if fn_entry is not None else None
+                    if by_flags is not None and set(by_flags) <= set(built) and all(
+                            texts <= built[v] for v, texts in by_flags.items()):
+                        built = by_flags
                 values = {}
                 for v, texts in built.items():
                     ds = {disp.get(answers.index(t)) if t in answers else None for t in texts}
