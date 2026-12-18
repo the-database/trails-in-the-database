@@ -49,8 +49,9 @@ and answers, the same ones of them) belongs to the nearest copy above it. A line
 record leads to (a shared "not enough gold", a first-meeting introduction),
 or that another menu's path goes back up to, can be reached without the
 answer, so it and every line after it stay untagged. Then
-branch_key is the Choice row and the answers' places in it ("3:0,2"),
-eng/jpn_branch_text their labels. English and Japanese are walked apart and
+branch_key is the Choice row and the answers' places in it ("3:0,2"; with
+the menu's file in front, "1316_lisa/31:0", when the line is in another file,
+as the tavern's people are), eng/jpn_branch_text their labels. English and Japanese are walked apart and
 a line is tagged only when both agree. Lines a branch reaches only through a
 hook in the program (Feena's menu) can't be followed and stay untagged.
 
@@ -464,7 +465,7 @@ def main():
             return 'jp', jp_menu[j]
         return None
 
-    shown = {}   # (fname, menu's first English answer id) -> (Choice row, answers' ids, labels)
+    shown = {}   # menu's first English answer id -> (fname, Choice row, answers' ids, labels)
 
     def choice_row(fname, row, answers):
         en_ans = [render(clean_lines(en[e]), False) for e, _ in answers if e is not None]
@@ -472,7 +473,7 @@ def main():
         stats['menus'] += 1
         stats['answers'] += len(answers)
         if all(e is not None and j is not None for e, j in answers):
-            shown[fname, answers[0][0]] = (row, [e for e, _ in answers], en_ans, jp_ans)
+            shown[answers[0][0]] = (fname, row, [e for e, _ in answers], en_ans, jp_ans)
         return (GAME_ID, fname, 1, row, CHOICE_NAMES[0], ' / '.join(en_ans),
                 CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in en_ans)), CHOICE_NAMES[1],
                 ' / '.join(jp_ans), CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in jp_ans)),
@@ -522,21 +523,23 @@ def main():
             elif lead is not None:
                 places[fname] = (name(lead, 'en'), name(lead, 'ja'))
 
-    # Branch columns: the Choice row in the same file and the answers' places.
+    # Branch columns: the Choice row (and its file, if not the row's) and the answers' places.
     tagged = []
     for r, tag in zip(rows, row_tags):
         branch = (None, None, None)
         if tag:
             fname, first, answers = tag
-            menu = shown.get((fname, first))
+            menu = shown.get(first)
             if menu:
-                choice, ids, en_ans, jp_ans = menu
+                menu_file, choice, ids, en_ans, jp_ans = menu
                 idx = sorted(ids.index(a) for a in answers)
-                branch = (f'{choice}:{",".join(map(str, idx))}', ' / '.join(en_ans[i] for i in idx),
+                where = '' if menu_file == fname else menu_file + '/'
+                branch = (f'{where}{choice}:{",".join(map(str, idx))}', ' / '.join(en_ans[i] for i in idx),
                           ' / '.join(jp_ans[i] for i in idx))
                 stats['branch rows'] += 1
+                stats['branch rows whose menu is in another file'] += bool(where)
             else:
-                stats['branch rows whose menu is elsewhere'] += 1
+                stats['branch rows whose menu has a one-language answer'] += 1
         tagged.append(r + branch)
     rows = tagged
 
@@ -578,7 +581,9 @@ def main():
           f'{stats["Chronicles portraits"]} Chronicles', file=err)
     print(f'choices: {stats["menus"]} menus, {stats["answers"]} answers', file=err)
     print(f'branches: {stats["branch rows"]} rows tagged; {stats["branch disagreements"]} English/Japanese '
-          f'disagreements; {stats["branch rows whose menu is elsewhere"]} rows whose menu is in another file',
+          f'disagreements; {stats["branch rows whose menu is in another file"]} of them in another file than '
+          f'their menu; {stats["branch rows whose menu has a one-language answer"]} left untagged as their menu '
+          'has a one-language answer',
           file=err)
 
 

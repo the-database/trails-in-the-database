@@ -52,7 +52,10 @@ script shows them and the script doesn't lead back (through its own menus'
 answers) to the menu's script. A line some of a menu's answers lead to, not
 all, is tagged with that menu's Choice row and those answers' places in it
 ("3:0,2", branch_key) and their labels (eng/jpn_branch_text), when the
-Choice row is above it in the same file. A line several menus lead to is
+Choice row is above it in the same file; or, when the menu is not in the
+line's file but in one earlier file (Lilia's lines after her mother's
+"Speak to Lilia"), with that file's name in front ("0805_banoa/45:1"), and
+of copies there, the last. A line several menus lead to is
 tagged only when they ask the same question and it follows answers with the
 same labels in each (the game repeats a menu, with answers added or dropped,
 for later in the story; each copy's "Ys" runs the same script), with the
@@ -632,6 +635,17 @@ def main():
                     stats['branch rows'] += 1
                     return (f'{choice}:{",".join(map(str, idx))}', ' / '.join(en[i] for i in idx),
                             ' / '.join(jp[i] for i in idx))
+        # The menu in another file: only if all its copies are in one earlier file; the last of them.
+        found = [(f, choice, ids, en, jp, menu, places) for f, menus_in in choices.items()
+                 for choice, ids, en, jp in menus_in for (_q, menu), places in claim.items()
+                 if sorted(ids) == sorted(menu) and len(places) < len(menu)]
+        if found and len({x[0] for x in found}) == 1 and found[0][0] < fname:
+            f, choice, ids, en, jp, menu, places = max(found, key=lambda x: x[1])
+            idx = sorted(ids.index(menu[p]) for p in places)
+            stats['branch rows'] += 1
+            stats['branch rows whose menu is in another file'] += 1
+            return (f'{f}/{choice}:{",".join(map(str, idx))}', ' / '.join(en[i] for i in idx),
+                    ' / '.join(jp[i] for i in idx))
         stats['branch rows with no Choice row above in the file'] += 1
         return None, None, None
 
@@ -676,7 +690,8 @@ def main():
     print(f'branches: {stats["branch rows"]} rows tagged; {stats["branch disagreements"]} English/Japanese '
           f'disagreements; left untagged: {stats["branch rows several menus lead to"]} rows several menus '
           f'lead to, {stats["branch rows with no Choice row above in the file"]} with no Choice row above '
-          'in the file', file=err)
+          f'in the file; {stats["branch rows whose menu is in another file"]} of the tagged rows are in '
+          'another file than their menu', file=err)
     print(f'rows with a portrait: {stats["Complete portraits"]} Complete, '
           f'{stats["Chronicles portraits"]} Chronicles', file=err)
 
