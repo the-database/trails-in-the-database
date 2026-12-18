@@ -22,8 +22,9 @@ unpacking. Under `lang/ja/` and `lang/en/`:
 Dialogue is opcode 0x8040 (speaker handle, three lines) and 0x8041 (floating
 text: voices in Adol's head, inscriptions; three ints, then ten lines).
 0x803f sets the name shown for the lines that follow ('' restores the
-speaker's own name, ' ' shows none). Dialogue choices (0x8036) are left out,
-as in the Ys VIII and Trails extractors. The party's handles aren't in any
+speaker's own name, ' ' shows none). A choice is a run of 0x8036 (number,
+text), one per answer, shown by 0x8037; it is one row with no speaker, its
+answers listed (CHOICE_HTML). The party's handles aren't in any
 map file, so their names are in PARTY. `UNDEF` is narration.
 
 A box with a portrait opens with a face code, `#<face>F` (the same in both
@@ -52,10 +53,12 @@ ENC = 'cp932'
 # The developers' test menu.
 SKIP_FILES = {'test'}
 
-OP_TALK, OP_FLOAT, OP_SET_NAME = 0x8040, 0x8041, 0x803f
+OP_TALK, OP_FLOAT, OP_SET_NAME, OP_CHOICE = 0x8040, 0x8041, 0x803f, 0x8036
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR = 0x82dd, 0x82de, 0x82df, 0x82e0
 
-NARRATION = {'UNDEF', 'PLAYER1'}
+CHOICE = 'CHOICE'               # the speaker code of a choice's row
+NARRATION = {'UNDEF', 'PLAYER1', CHOICE}
+CHOICE_HTML = '<div class="choices">{}</div>'
 PARTY = {
     'ADOL': ('Adol', 'アドル'),
     'DUREN': ('Duren', 'デュレン'),
@@ -166,7 +169,14 @@ def parse_script(path):
     out = []
     for scene, (_name, off, size) in enumerate(functions(data)):
         override = None
+        answers = []
         for op, args in commands(data, off, size):
+            if op == OP_CHOICE:
+                answers += [clean_line(a) for a in args if isinstance(a, str)]
+                continue
+            if answers:
+                out.append((scene, CHOICE, [x for x in answers if x], None, None))
+                answers = []
             if op == OP_SET_NAME and args and isinstance(args[0], str):
                 name = args[0]
                 override = None if name == '' else name.strip(' \u3000')
@@ -179,6 +189,8 @@ def parse_script(path):
             elif op == OP_FLOAT:
                 lines = [clean_line(a) for a in mark_roo([a for a in args if isinstance(a, str)])]
                 out.append((scene, 'UNDEF', [x for x in lines if x], None, None))
+        if answers:
+            out.append((scene, CHOICE, [x for x in answers if x], None, None))
     return out
 
 
@@ -266,7 +278,11 @@ def join_search(lines, words):
     return out
 
 
-def render(lines, html, words=None):
+def render(lines, html, words=None, choice=False):
+    if html and choice:
+        return CHOICE_HTML.format(''.join(f'<div>{x}</div>' for x in lines))
+    if not html and choice:
+        return ' / '.join(lines)
     if html:
         text = '<br/>'.join(lines)
         text = RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', text)
@@ -350,8 +366,10 @@ def main():
             elif face:
                 stats['faces with no image'] += 1
             row += 1
-            rows.append((GAME_ID, stem, scene, row, eng, render(e[2], False, words),
-                         render(e[2], True), jpn, render(j[2], False), render(j[2], True),
+            choice = code == CHOICE
+            rows.append((GAME_ID, stem, scene, row, eng, render(e[2], False, words, choice),
+                         render(e[2], True, choice=choice), jpn, render(j[2], False, choice=choice),
+                         render(j[2], True, choice=choice),
                          '', icon))
         stats['files'] += bool(row)
 
