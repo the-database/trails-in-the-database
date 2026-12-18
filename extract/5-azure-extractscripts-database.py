@@ -2,7 +2,10 @@
 
 Mirrors the game-4 (Zero) extractor — Azure uses the same decompiled-Python
 scena format from EDDecompiler and the same dialogue ops. See
-4-zero-extractscripts-database.py for the detailed format notes.
+4-zero-extractscripts-database.py for the detailed format notes, including
+how 0xFE ("this") is resolved: through Call()ers to the talk function a
+DeclNpc points at, and for a map's extra scena files (X_1) through the base
+file's DeclNpc list.
 """
 
 import ast
@@ -157,6 +160,7 @@ def parse_scena(path):
     string_list = []
     npcs = []
     dialogues = []
+    calls = []          # (fn_idx, callee scena, callee fn)
 
     fn_idx = -1
     talk_actor = None
@@ -225,6 +229,12 @@ def parse_scena(path):
                 talk_actor = v
             continue
 
+        if name == 'Call' and len(call.args) >= 2:
+            target = [_const_value(a) for a in call.args[:2]]
+            if all(isinstance(v, int) for v in target):
+                calls.append((fn_idx, target[0], target[1]))
+            continue
+
         if name == 'SetChrName' and call.args:
             v = _const_value(call.args[0])
             if isinstance(v, str):
@@ -252,7 +262,7 @@ def parse_scena(path):
         if fc is None:
             continue
         chr_id_faces.setdefault(char_id, set()).add(fc)
-    return {'string_list': string_list, 'npcs': npcs,
+    return {'string_list': string_list, 'npcs': npcs, 'calls': calls,
             'addressed_chr_ids': addressed,
             'chr_id_faces': chr_id_faces}, dialogues
 
@@ -288,6 +298,59 @@ def scena_num_for(stem):
         except ValueError:
             return 0
     return 0
+
+
+def base_stem(stem):
+    """'t1540_1' -> 't1540'; 't1540' -> 't1540'."""
+    return stem.rsplit('_', 1)[0] if scena_num_for(stem) else stem
+
+
+def link_scena_files(parsed):
+    """Give each map's extra scena files (X_1, ...) the base file's NPCs, and
+    each file ctx['this_npc']: {fn: DeclNpc index} of the NPC its 0xFE means
+    (whose talk function it is, or the one that Call()s it; only if every
+    path agrees)."""
+    groups = {}
+    for stem in parsed:
+        groups.setdefault(base_stem(stem), []).append(stem)
+    for base, stems in groups.items():
+        base_ctx = parsed[base][0] if base in parsed else None
+        if base_ctx is not None:
+            for stem in stems:
+                ctx = parsed[stem][0]
+                if stem != base and not ctx['npcs']:
+                    ctx['npcs'] = base_ctx['npcs']
+                    ctx['string_list'] = base_ctx['string_list']
+        npcs = base_ctx['npcs'] if base_ctx is not None else []
+        bound = {}
+        for i, n in enumerate(npcs):
+            if n[1] is not None and n[2] is not None:
+                bound.setdefault((n[1], n[2]), i)
+        callers = {}
+        for stem in stems:
+            for fn, scena, target in parsed[stem][0].get('calls', []):
+                callers.setdefault((scena, target), set()).add((scena_num_for(stem), fn))
+
+        def this_of(key, seen):
+            if key in bound:
+                return {bound[key]}
+            if key in seen:
+                return set()
+            seen.add(key)
+            out = set()
+            for caller in callers.get(key, ()):
+                out |= this_of(caller, seen)
+            return out
+
+        for stem in stems:
+            ctx, dialogues = parsed[stem]
+            num = scena_num_for(stem)
+            this = {}
+            for fn in {d[0] for d in dialogues}:
+                found = this_of((num, fn), set())
+                if len(found) == 1:
+                    this[fn] = found.pop()
+            ctx['this_npc'] = this
 
 
 def resolve_speaker(char_id, op_name, npc_inline, latched, talk_actor,
@@ -394,6 +457,14 @@ def resolve_speaker(char_id, op_name, npc_inline, latched, talk_actor,
         if local:
             return local
 
+    # 0xFE ("this"): the NPC whose talk function this is, used after the face
+    # below. (Zero lets a known character's binding beat the face; here that
+    # only swaps names of the same person: "Divine Wolf Zeit" -> "Zeit",
+    # "Sergeant Major Seeker" -> "Noel", and t_name's "Ellie" for Elie.)
+    this = ''
+    if char_id == 0xFE and op_name != 'AnonymousTalk' and talk_actor in (None, 0xFE):
+        this = _from_npc_idx(ctx.get('this_npc', {}).get(fn_idx))
+
     face = _from_face(side_tname)
     if face:
         return face
@@ -409,11 +480,7 @@ def resolve_speaker(char_id, op_name, npc_inline, latched, talk_actor,
             return _from_tname(eff)
         if eff != 0xFE and PARTY_SLOT_COUNT <= eff < 0xFE:
             return _from_local_npc(eff)
-        for i, n in enumerate(npcs):
-            ts, tf = n[1], n[2]
-            if ts == scena_num and tf == fn_idx:
-                return _from_npc_idx(i)
-        return ''
+        return this
 
     if 0 <= char_id < PARTY_SLOT_COUNT:
         return ''
@@ -781,11 +848,15 @@ def main():
     bsl_face_to_known = build_bsl_face_to_known(parsed_jp.values(), jp_tname)
     print(f'  resolved {len(bsl_face_to_known)} BSL-confirmed face_char -> chr_id mappings', file=sys.stderr)
 
+    parsed_en = {stem: parse_scena(en_files[stem]) for stem in en_files}
+    link_scena_files(parsed_en)
+    link_scena_files(parsed_jp)
+
     rows = []
     stems = sorted(set(en_files) | set(jp_files))
     for stem in stems:
         scena_num = scena_num_for(stem)
-        en_ctx, en_d = parse_scena(en_files[stem]) if stem in en_files else (empty_ctx, [])
+        en_ctx, en_d = parsed_en.get(stem, (empty_ctx, []))
         jp_ctx, jp_d = parsed_jp.get(stem, (empty_ctx, []))
         en_ctx['phantom_overrides'] = compute_phantom_overrides(en_ctx, en_tname)
         en_ctx['tname_name_freq'] = en_name_freq
