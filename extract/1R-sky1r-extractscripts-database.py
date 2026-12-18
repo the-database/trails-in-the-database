@@ -17,6 +17,17 @@ Differences from horizon:
 Active voice (the party banter that plays on the field) comes from
 t_active_voice.tbl and goes in as one more file, `active_voice`; see
 active_voice_exchanges.
+
+Menus: `menu_create(id, ...)`, then `menu_additem(id, "answer", value)` per
+answer (some inside if-branches), then `menu_open(id, ...)` shows it. Each
+menu is one row where it is opened, speaker Choice / 選択肢, its answers
+listed (CHOICE_HTML); the menus carry no title. A `menu_open` with no
+`menu_create` since the last one reopens the same menu and adds no row.
+An answer added in several branches (an elevator's floors, each also
+with a ★ variant for the current floor, keep the ★ one apart) is listed
+once. Developer menus are left out: the dated battle tests in `system`
+(FieldBattleTrial20221205 ...) and the event viewers in `TKFront` scenes
+(personalTemplate, and mp6800 in the 2nd Chapter).
 """
 
 import ast
@@ -98,6 +109,15 @@ DIALOGUE_CALL_RE = re.compile(r'\bsystem\s*\[\s*5\s*,\s*(?:0|6|8)\s*\]\s*\(')
 # OP-27 equivalent: chr_set_display_name(chrId, "name")
 DISPLAY_NAME_CALL_RE = re.compile(r'\bchr_set_display_name\s*\(')
 
+# Menus: menu_create(id, ...), menu_additem(id, "answer", value), menu_open(id, ...).
+MENU_CALL_RE = re.compile(r'\bmenu_(create|additem|open)\s*\(')
+# The chr_id of a menu's dialogue tuple, so the EN/JP alignment pairs menus
+# only with menus.
+MENU = 'MENU'
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
+DEBUG_MENU_SCENE_RE = re.compile(r'^TKFront$|Trial\d{8}$')
+
 
 def _find_balanced(s, open_paren_idx):
     """Given position of an opening '(' in s, return index AFTER the
@@ -170,7 +190,7 @@ def parse_script(path):
     events = []
 
     for m in FN_HEADER_RE.finditer(src):
-        events.append((m.start(), 'fn', None))
+        events.append((m.start(), 'fn', m.group(1)))
 
     for m in DIALOGUE_CALL_RE.finditer(src):
         open_paren = m.end() - 1
@@ -186,16 +206,27 @@ def parse_script(path):
             continue
         events.append((m.start(), 'set_name', src[m.start():end]))
 
+    for m in MENU_CALL_RE.finditer(src):
+        open_paren = m.end() - 1
+        end = _find_balanced(src, open_paren)
+        if end == -1:
+            continue
+        events.append((m.start(), 'menu_' + m.group(1), src[m.start():end]))
+
     events.sort(key=lambda e: e[0])
 
     dialogues = []
     scene_idx = -1
     latched = {}
+    menus = {}          # menu id -> answers added since its menu_create
+    debug_scene = False
 
     for _pos, kind, payload in events:
         if kind == 'fn':
             scene_idx += 1
             latched = {}
+            menus = {}
+            debug_scene = bool(DEBUG_MENU_SCENE_RE.search(payload))
             continue
         if scene_idx < 0:
             continue
@@ -214,6 +245,22 @@ def parse_script(path):
                         latched[cid] = nm
                     else:
                         latched.pop(cid, None)
+            continue
+
+        if kind.startswith('menu_'):
+            menu_id = _const_value(args[0]) if args else None
+            if kind == 'menu_create':
+                menus[menu_id] = []
+            elif kind == 'menu_additem' and menu_id in menus and len(args) >= 2:
+                text = _const_value(args[1])
+                if isinstance(text, str):
+                    cleaned = ANGLE_TAG_RE.sub('', _mark_ruby(text)).strip()
+                    if cleaned and cleaned not in menus[menu_id]:
+                        menus[menu_id].append(cleaned)
+            elif kind == 'menu_open':
+                answers = menus.pop(menu_id, None)
+                if answers and not debug_scene:
+                    dialogues.append((scene_idx, MENU, answers, None, ''))
             continue
 
         if kind == 'dialogue':
@@ -432,6 +479,14 @@ def clean_text(lines, joiner):
     text = text.replace('㈱', '♥')
     text = _render_ruby(text, html=(joiner == '<br/>'))
     return text.strip()
+
+
+def choice_text(answers, html):
+    """A menu's row text: its answers listed (html), or joined with ' / '."""
+    answers = [clean_text([a], '<br/>' if html else ' ') for a in answers]
+    if html:
+        return CHOICE_HTML.format(''.join(f'<div>{a}</div>' for a in answers)) if answers else ''
+    return ' / '.join(answers)
 
 
 def sql_escape(s):
@@ -710,6 +765,16 @@ def main():
             scene = jp_scene if jp_t else en_scene
             chr_id = jp_chr if jp_chr is not None else en_chr
             vid = jp_voice or en_voice
+
+            if chr_id == MENU:
+                rows.append([
+                    str(GAME_ID), stem, str(scene), str(rownum),
+                    CHOICE_NAMES[0], choice_text(en_lines, False), choice_text(en_lines, True),
+                    CHOICE_NAMES[1], choice_text(jp_lines, False), choice_text(jp_lines, True),
+                    '', '',
+                ])
+                rownum += 1
+                continue
 
             eng_chr = speaker(en_chr if en_t else chr_id, en_override,
                               en_tname, 'name', voice_id=vid)
