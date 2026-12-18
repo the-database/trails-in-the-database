@@ -28,6 +28,7 @@ import re
 import sqlite3
 import struct
 import sys
+from collections import Counter
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -285,6 +286,616 @@ def _xlsx_segments(cells, header, want_chrid):
     return {'chrid': chrid, 'segments': segments}
 
 
+# --- Choice branches ----------------------------------------------------------
+# Dialogue that follows one answer of a choice menu gets branch_key
+# ('<row of the Choice row>:<answer indexes>') and the answer labels.
+# Each function is a flat list of steps: labels, Jump, If (jumps when its
+# condition is false), Switch, Return, variable writes, calls, menu shows and
+# talk lines. For each answer value the function is walked from the menu's
+# show with the result variable holding that value; a test that can't be
+# decided goes both ways. A line reached by only some answers, before the
+# paths rejoin (at a step every answer reaches), is tagged with them. A jump
+# back above the menu ends a path. A call into a function of this file is
+# followed when nothing else names that function (one call site). A line in
+# two menus' branches takes the innermost menu, else no tag. Anything the walk
+# can't read (an answer value that isn't a number, a test on the result it
+# can't work out) leaves the menu untagged.
+
+BR_TRUTHY = 'truthy'  # nonzero, value unknown
+BR_MAX_STATES = 200000
+
+
+class BrLost(Exception):
+    """A test on known values the walk can't compute."""
+
+
+def _br_cmp(f):
+    return lambda a, b: int(f(a, b))
+
+
+BR_BINARY = {
+    'Equ': _br_cmp(lambda a, b: a == b), 'Neq': _br_cmp(lambda a, b: a != b),
+    'Lss': _br_cmp(lambda a, b: a < b), 'Gtr': _br_cmp(lambda a, b: a > b),
+    'Leq': _br_cmp(lambda a, b: a <= b), 'Geq': _br_cmp(lambda a, b: a >= b),
+    'And': lambda a, b: a & b, 'Or': lambda a, b: a | b, 'Xor': lambda a, b: a ^ b,
+    'Add': lambda a, b: a + b, 'Sub': lambda a, b: a - b, 'Mul': lambda a, b: a * b,
+    'Nez64': lambda a, b: int(a != 0 and b != 0),
+}
+BR_UNARY = {'Ez': lambda a: int(a == 0), 'Neg': lambda a: -a, 'Not': lambda a: ~a}
+BR_ASSIGN = {'Nop': None, 'Add2': 'Add', 'Sub2': 'Sub', 'Mul2': 'Mul', 'And2': 'And',
+             'Or2': 'Or', 'Xor2': 'Xor'}
+
+
+def br_eval(tokens, env):
+    """Run an expression: tokens are ('n', int) push, ('v', var) push var,
+    ('?',) push unknown, ('op', name). Returns an int, BR_TRUTHY or None
+    (unknown); raises BrLost when known values meet an op it can't do."""
+    st = []
+    for t in tokens:
+        if t[0] == 'n':
+            st.append(t[1])
+        elif t[0] == 'v':
+            st.append(env.get(t[1]))
+        elif t[0] == '?':
+            st.append(None)
+        elif t[0] == '!':
+            raise BrLost('unreadable expression')
+        else:
+            op = t[1]
+            if op == 'Return':
+                break
+            if op in BR_UNARY:
+                if not st:
+                    raise BrLost(op)
+                a = st.pop()
+                if a is None:
+                    st.append(None)
+                elif a is BR_TRUTHY:
+                    st.append(0 if op == 'Ez' else None)
+                else:
+                    st.append(BR_UNARY[op](a))
+            elif op in BR_BINARY:
+                if len(st) < 2:
+                    raise BrLost(op)
+                b, a = st.pop(), st.pop()
+                if a is not None and a is not BR_TRUTHY and b is not None and b is not BR_TRUTHY:
+                    st.append(BR_BINARY[op](a, b))
+                elif op == 'Nez64' and (a == 0 or b == 0):
+                    st.append(0)
+                elif op == 'Nez64' and a is BR_TRUTHY and b is BR_TRUTHY:
+                    st.append(1)
+                elif op == 'Or' and (a is BR_TRUTHY or b is BR_TRUTHY
+                                     or (a not in (None, 0)) or (b not in (None, 0))):
+                    st.append(BR_TRUTHY)
+                elif op == 'And' and (a == 0 or b == 0):
+                    st.append(0)
+                else:
+                    st.append(None)
+            elif op in BR_ASSIGN:
+                # Assignment forms only make sense in br_assign; as a test
+                # they leave the stack as is.
+                pass
+            else:
+                if any(x is not None for x in st):
+                    raise BrLost(op)
+                return None
+    return st[-1] if st else None
+
+
+def br_assign(tokens, env, var):
+    """ExecExpressionWithVar: the last op before Return says how (Nop is =).
+    var None: a write to a variable it can't tell, which forgets them all."""
+    if var is None:
+        env.clear()
+        return
+    ops = [t[1] for t in tokens if t[0] == 'op' and t[1] != 'Return']
+    how = ops[-1] if ops else None
+    if how not in BR_ASSIGN:
+        env.pop(var, None)
+        return
+    try:
+        val = br_eval(tokens, env)
+    except BrLost:
+        val = None
+    if BR_ASSIGN[how] is not None:
+        old = env.get(var)
+        if val is None or old is None or val is BR_TRUTHY or old is BR_TRUTHY:
+            val = None
+        else:
+            val = BR_BINARY[BR_ASSIGN[how]](old, val)
+    if val is None:
+        env.pop(var, None)
+    else:
+        env[var] = val
+
+
+class BrFunc:
+    """One function's steps. Steps:
+      ('label', key) ('jump', key) ('if', tokens, key) ('return',)
+      ('switch', tokens, [(value, key), ...], default_key or None)
+      ('set', var, tokens) ('show', var, menu_or_None) ('call', name)
+      ('talk', dialogue)
+    """
+    def __init__(self, name):
+        self.name = name
+        self.steps = []
+        self.labels = {}
+
+    def add(self, step):
+        if step[0] == 'label':
+            self.labels.setdefault(step[1], len(self.steps))
+        self.steps.append(step)
+
+
+def br_walk(funcs, follow, fname, start, var, value, stop):
+    """Nodes (fname, index) reached from step `start` of fname with var ==
+    value, not entering nodes in `stop` nor jumping back to <= start in the
+    menu's own function. Returns the set of nodes."""
+    reached = set()
+    seen = set()
+    todo = [(fname, start + 1, ((var, value),), ())]
+    while todo:
+        fn, i, env_t, calls = todo.pop()
+        key = (fn, i, env_t, calls)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > BR_MAX_STATES:
+            raise BrLost('too many states')
+        f = funcs[fn]
+        if i >= len(f.steps):
+            if calls:
+                (rf, ri), calls = calls[-1], calls[:-1]
+                todo.append((rf, ri, env_t, calls))
+            continue
+        node = (fn, i)
+        if node in stop:
+            continue
+        reached.add(node)
+        step = f.steps[i]
+        kind = step[0]
+        env = dict(env_t)
+
+        def goto(k, env=env):
+            j = f.labels.get(k)
+            if j is None:
+                raise BrLost('jump target not found')
+            if not calls and fn == fname and j <= start:
+                return  # loops back above the menu
+            todo.append((fn, j, tuple(sorted(env.items())), calls))
+
+        def nxt(env=env, fn=fn, calls=calls):
+            todo.append((fn, i + 1, tuple(sorted(env.items())), calls))
+
+        if kind == 'jump':
+            goto(step[1])
+        elif kind == 'if':
+            c = br_eval(step[1], env)
+            if c is None:
+                nxt()
+                goto(step[2])
+            elif c is BR_TRUTHY or c != 0:
+                nxt()
+            else:
+                goto(step[2])
+        elif kind == 'switch':
+            c = br_eval(step[1], env)
+            if c is None or c is BR_TRUTHY:
+                for _v, k in step[2]:
+                    goto(k)
+                if step[3] is not None:
+                    goto(step[3])
+            else:
+                hit = [k for v, k in step[2] if v == c]
+                if hit:
+                    goto(hit[0])
+                elif step[3] is not None:
+                    goto(step[3])
+        elif kind == 'return':
+            if calls:
+                (rf, ri), rest = calls[-1], calls[:-1]
+                todo.append((rf, ri, tuple(sorted(env.items())), rest))
+        elif kind == 'set':
+            br_assign(step[2], env, step[1])
+            nxt()
+        elif kind == 'show':
+            if step[1] is not None:
+                env.pop(step[1], None)
+            nxt()
+        elif kind == 'call':
+            callee = step[1]
+            if (callee in follow and callee in funcs and callee != fn
+                    and all(c[0] != callee for c in calls) and len(calls) < 8):
+                todo.append((callee, 0, tuple(sorted(env.items())), calls + ((fn, i + 1),)))
+            else:
+                nxt()
+        else:
+            nxt()
+    return reached
+
+
+def br_head(funcs, fname, start, var, values):
+    """The steps after a menu's show that every answer runs before the first
+    test that sends answers different ways: these are not a rejoin."""
+    f = funcs[fname]
+    envs = {a: {var: a} for a in values}
+    head = set()
+    i = start + 1
+    while i < len(f.steps) and (fname, i) not in head:
+        head.add((fname, i))
+        step = f.steps[i]
+        kind = step[0]
+        if kind == 'jump':
+            j = f.labels.get(step[1])
+            if j is None or j <= start:
+                break
+            i = j
+            continue
+        if kind in ('if', 'switch'):
+            outs = set()
+            for env in envs.values():
+                c = br_eval(step[1], env)
+                if kind == 'if':
+                    if c is None:
+                        outs.add(None)
+                    elif c is BR_TRUTHY or c != 0:
+                        outs.add(i + 1)
+                    else:
+                        outs.add(f.labels.get(step[2]))
+                else:
+                    hit = [k for v, k in step[2] if v == c] if c not in (None, BR_TRUTHY) else None
+                    if hit is None:
+                        outs.add(None)
+                    else:
+                        outs.add(f.labels.get(hit[0] if hit else step[3]))
+            if len(outs) != 1 or None in outs:
+                break
+            j = outs.pop()
+            if j <= start:
+                break
+            i = j
+            continue
+        if kind in ('return', 'call'):
+            break
+        if kind == 'set':
+            for env in envs.values():
+                br_assign(step[2], env, step[1])
+        elif kind == 'show' and step[1] is not None:
+            for env in envs.values():
+                env.pop(step[1], None)
+        i += 1
+    return head
+
+
+def br_tag_file(funcs, follow, menus):
+    """funcs: name -> BrFunc; follow: names of functions with one call site;
+    menus: list of (fname, show_index, var, values, menu_dialogue).
+    Returns {id(dialogue): (dialogue, menu_dialogue, frozenset(values))} for
+    talk lines tagged with a proper subset of their menu's answers, and the
+    number of menus skipped as unreadable."""
+    cands = {}   # id(d) -> (d, [(menu_d, S)])
+    reach = {}   # id(menu_d) -> nodes in its branches
+    shows = {}   # id(menu_d) -> its show node
+    skipped = 0
+    for fname, si, var, values, menu_d in menus:
+        if (var is None or len(values) < 2 or len(set(values)) != len(values)
+                or not all(isinstance(v, int) for v in values)):
+            skipped += 1
+            continue
+        try:
+            first = {a: br_walk(funcs, follow, fname, si, var, a, frozenset()) for a in values}
+            join = frozenset(set.intersection(*first.values())
+                             - br_head(funcs, fname, si, var, values))
+            got = {a: br_walk(funcs, follow, fname, si, var, a, join) for a in values}
+        except BrLost:
+            skipped += 1
+            continue
+        allv = frozenset(values)
+        union = set().union(*got.values())
+        reach[id(menu_d)] = union
+        shows[id(menu_d)] = (fname, si)
+        for node in union:
+            step = funcs[node[0]].steps[node[1]]
+            if step[0] != 'talk':
+                continue
+            s = frozenset(a for a in values if node in got[a])
+            if s == allv:
+                continue
+            d = step[1]
+            cands.setdefault(id(d), (d, []))[1].append((menu_d, s))
+    out = {}
+    for key, (d, cs) in cands.items():
+        if len(cs) > 1:
+            inner = [c for c in cs
+                     if all(shows[id(c[0])] in reach[id(o[0])] for o in cs if o[0] is not c[0])]
+            if len(inner) != 1:
+                continue
+            cs = inner
+        out[key] = (d, cs[0][0], cs[0][1])
+    return out, skipped
+
+
+def br_merge_dups(tags, groups, menu_values):
+    """The voiced-duplicate dedup keeps one line of a run of branch copies:
+    it gets the union of the copies' answers, and no tag unless every copy
+    has one from the same menu and the union is not every answer."""
+    out = {}
+    for kept, copies in groups:
+        ts = [tags.get(id(c)) for c in copies]
+        if any(t is None for t in ts) or len({id(t[1]) for t in ts}) != 1:
+            continue
+        menu_d = ts[0][1]
+        s = frozenset().union(*(t[2] for t in ts))
+        if s == frozenset(menu_values[id(menu_d)][1]):
+            continue
+        out[id(kept)] = (kept, menu_d, s)
+    return out
+
+
+def br_labels(menu_values, menu_d, s, newline_clean):
+    """Display indexes and label of answer values s in one language's
+    Choice row: None if a value has no shown answer, [] if no answers."""
+    if menu_d is None:
+        return None
+    _m, values, texts = menu_values[id(menu_d)]
+    idx_of, shown = {}, []
+    for v, t in zip(values, texts):
+        c = newline_clean(t)
+        if c:
+            idx_of[v] = len(shown)
+            shown.append(c)
+    if not shown:
+        return []
+    if any(v not in idx_of for v in s):
+        return None
+    idx = sorted(idx_of[v] for v in s)
+    if len(idx) == len(shown):
+        return None
+    return idx, ' / '.join(shown[i] for i in idx)
+
+
+# Walk steps from the XLSX bytecode. Pointers are formulas (=A<row>) naming
+# the target instruction's row; its Location cell is the step key.
+# Expressions (If, Switch, the variable write) are byte codes in cells:
+# 0x00 n = push n, 0x23 v = push var v, 0x1c Start..End = an embedded
+# instruction, 0x1e/0x1f/0x20/0x21/0x24/0x25 = other pushes, 0x01 = end.
+BR_EXPR_OPS = {
+    0x02: 'Equ', 0x03: 'Neq', 0x04: 'Lss', 0x05: 'Gtr', 0x06: 'Leq', 0x07: 'Geq',
+    0x08: 'Ez', 0x09: 'Nez64', 0x0A: 'And', 0x0B: 'Or', 0x0C: 'Add', 0x0D: 'Sub',
+    0x0E: 'Neg', 0x0F: 'Xor', 0x10: 'Mul', 0x11: 'Div', 0x12: 'Mod', 0x13: 'Nop',
+    0x14: 'Mul2', 0x15: 'Div2', 0x16: 'Mod2', 0x17: 'Add2', 0x18: 'Sub2',
+    0x19: 'And2', 0x1A: 'Xor2', 0x1B: 'Or2', 0x1D: 'Not',
+}
+BR_PUSH_WIDTH = {0x1e: 1, 0x1f: 1, 0x20: 1, 0x21: 2, 0x22: 0, 0x24: 1, 0x25: 1}
+BR_OP_RETURN, BR_OP_CALL, BR_OP_JUMP, BR_OP_IF, BR_OP_SWITCH, BR_OP_SETVAR = 1, 2, 3, 5, 6, 18
+BR_SCRIPT_CURRENT = 11
+TAG_F = f'{{{NS_URI}}}f'
+
+
+def _br_col(ref):
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n - 1
+
+
+def _br_grid(path):
+    """sheet1 as [(row number, {column: (value, formula or None)})]."""
+    with zipfile.ZipFile(path) as z:
+        try:
+            ss_xml = z.read('xl/sharedStrings.xml')
+        except KeyError:
+            ss_xml = b''
+        sheet_xml = z.read('xl/worksheets/sheet1.xml')
+    strs = []
+    if ss_xml:
+        for si in ET.fromstring(ss_xml):
+            if si.tag == TAG_SI:
+                strs.append(''.join(el.text or '' for el in si.iter(TAG_T)))
+    out = []
+    for r in ET.fromstring(sheet_xml).iter(TAG_ROW):
+        cells = {}
+        for c in r:
+            if c.tag != TAG_C:
+                continue
+            v = f = None
+            for child in c:
+                if child.tag == TAG_V:
+                    v = child.text
+                elif child.tag == TAG_F:
+                    f = child.text
+            if v is not None and c.get('t') == 's':
+                v = strs[int(v)]
+            cells[_br_col(c.get('r'))] = (v if v is not None else '', f)
+        out.append((int(r.get('r')), cells))
+    return out
+
+
+def _br_int(cells, k):
+    try:
+        return int(cells[k][0])
+    except (KeyError, ValueError):
+        return None
+
+
+def br_xlsx_expr(cells, header, k):
+    """The expression from column k: (tokens, next column). Tokens are
+    [('!',)] (unreadable) with column None if it can't be read."""
+    toks = []
+    while True:
+        c = _br_int(cells, k)
+        k += 1
+        if c is None:
+            return [('!',)], None
+        if c == 1:
+            toks.append(('op', 'Return'))
+            return toks, k
+        if c == 0x00:
+            v = _br_int(cells, k)
+            k += 1
+            toks.append(('n', v) if v is not None else ('?',))
+        elif c == 0x23:
+            v = _br_int(cells, k)
+            k += 1
+            toks.append(('v', v) if v is not None else ('!',))
+        elif c == 0x1c:
+            if header.get(k) != 'Start':
+                return [('!',)], None
+            depth = 0
+            while k in header:
+                depth += {'Start': 1, 'End': -1}.get(header[k], 0)
+                k += 1
+                if depth == 0:
+                    break
+            else:
+                return [('!',)], None
+            toks.append(('?',))
+        elif c in BR_PUSH_WIDTH:
+            k += BR_PUSH_WIDTH[c]
+            toks.append(('?',))
+        elif c in BR_EXPR_OPS:
+            toks.append(('op', BR_EXPR_OPS[c]))
+        else:
+            return [('!',)], None
+
+
+BR_NAME_COUNTS = {}
+
+
+def br_name_files(path):
+    """Strings of all scripts of path's language (scena and talk) by how many
+    files carry them: a function named in one file only, by its definition
+    and one call, has a single call site."""
+    lang = os.path.basename(os.path.dirname(path))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+    if (root, lang) not in BR_NAME_COUNTS:
+        counts = Counter()
+        for kind in ('scena', 'talk'):
+            d = os.path.join(root, kind, lang)
+            if not os.path.isdir(d):
+                continue
+            for entry in os.listdir(d):
+                if not entry.endswith('.xlsx'):
+                    continue
+                with zipfile.ZipFile(os.path.join(d, entry)) as z:
+                    try:
+                        ss_xml = z.read('xl/sharedStrings.xml')
+                    except KeyError:
+                        continue
+                counts.update({''.join(el.text or '' for el in si.iter(TAG_T))
+                               for si in ET.fromstring(ss_xml) if si.tag == TAG_SI})
+        BR_NAME_COUNTS[(root, lang)] = counts
+    return BR_NAME_COUNTS[(root, lang)]
+
+
+BR_TAGS = {}    # id(dialogue) -> (dialogue, menu dialogue, answer values)
+BR_MENUS = {}   # id(menu dialogue) -> (menu dialogue, values, texts)
+BR_STATS = Counter()
+
+
+def br_finish(path, talk_at, show_at, groups):
+    """Tag one parsed file's lines (into BR_TAGS). talk_at: Location ->
+    its dialogue lines; show_at: Location -> (variable, menu dialogue)."""
+    grid = _br_grid(path)
+    loc_of = {r: _br_int(cells, 0) for r, cells in grid}
+
+    def ptr(cells, k):
+        f = cells.get(k, ('', None))[1]
+        m = re.fullmatch(r'\$?A\$?(\d+)', f or '')
+        return loc_of.get(int(m.group(1))) if m else None
+
+    funcs, calls, menus, refs = {}, Counter(), [], Counter()
+    f, header = None, {}
+    for _r, cells in grid:
+        first = cells.get(0, ('', None))[0]
+        for v, _f in cells.values():
+            refs[v] += 1
+        if first == 'FUNCTION':
+            name = cells.get(1, ('', None))[0]
+            f = funcs[name] = BrFunc(name)
+            header = {}
+            continue
+        if first == 'Location':
+            header = {k: v for k, (v, _f) in cells.items()}
+            continue
+        loc = _br_int(cells, 0)
+        op = _br_int(cells, 1)
+        if f is None or loc is None or op is None:
+            continue
+        f.add(('label', loc))
+        if op == BR_OP_RETURN:
+            f.add(('return',))
+        elif op == BR_OP_JUMP:
+            f.add(('jump', ptr(cells, 2)))
+        elif op == BR_OP_IF:
+            toks, k = br_xlsx_expr(cells, header, 2)
+            f.add(('if', toks, ptr(cells, k) if k is not None else None))
+        elif op == BR_OP_SWITCH:
+            toks, k = br_xlsx_expr(cells, header, 2)
+            n = _br_int(cells, k) if k is not None else None
+            if n is None:
+                f.add(('jump', None))
+                continue
+            cases = [(_br_int(cells, k + 1 + 2 * i), ptr(cells, k + 2 + 2 * i)) for i in range(n)]
+            f.add(('switch', toks, cases, ptr(cells, k + 1 + 2 * n)))
+        elif op == BR_OP_SETVAR:
+            toks, _k = br_xlsx_expr(cells, header, 3)
+            f.add(('set', _br_int(cells, 2), toks))
+        elif op == BR_OP_CALL and _br_int(cells, 2) == BR_SCRIPT_CURRENT:
+            name = cells.get(3, ('', None))[0]
+            f.add(('call', name))
+            calls[name] += 1
+        if loc in show_at:
+            var, menu_d = show_at[loc]
+            if menu_d is not None:
+                menus.append((f.name, len(f.steps), var, BR_MENUS[id(menu_d)][1], menu_d))
+            f.add(('show', var, menu_d))
+        for d in talk_at.get(loc, ()):
+            f.add(('talk', d))
+    files = br_name_files(path)
+    follow = {n for n, k in calls.items()
+              if k == 1 and n in funcs and refs[n] == 2 and files[n] == 1}
+    tags, skipped = br_tag_file(funcs, follow, menus)
+    BR_STATS['menus unreadable'] += skipped
+    BR_TAGS.update(br_merge_dups(tags, groups, BR_MENUS))
+
+
+def br_side(t):
+    info = BR_TAGS.get(id(t)) if t is not None else None
+    return info if info is not None and info[0] is t else None
+
+
+def br_resolve(en_t, jp_t, menu_row, choice_at):
+    """branch_key, eng_branch_text, jpn_branch_text for one output row."""
+    none = [None, None, None]
+    e, j = br_side(en_t), br_side(jp_t)
+    if e is None and j is None:
+        return none
+    if en_t is not None and jp_t is not None:
+        if e is None or j is None or e[2] != j[2] \
+                or menu_row.get(id(e[1])) != menu_row.get(id(j[1])):
+            BR_STATS['EN/JP disagree'] += 1
+            return none
+    tag = e or j
+    row = menu_row.get(id(tag[1]))
+    if row is None:
+        BR_STATS['menu without row'] += 1
+        return none
+    clean = lambda t: clean_text([t], '<br/>')
+    sides = [br_labels(BR_MENUS, m, tag[2], clean) if m is not None else []
+             for m in choice_at[row]]
+    if any(s is None for s in sides) or not any(sides):
+        BR_STATS['answers not shown'] += 1
+        return none
+    idx = [s[0] for s in sides if s]
+    if any(i != idx[0] for i in idx):
+        BR_STATS['EN/JP answer order differs'] += 1
+        return none
+    return [f'{row}:' + ','.join(map(str, idx[0]))] + [s[1] if s else None for s in sides]
+
+
 def parse_xlsx(path, name2_to_chrid):
     """Walk one CS1 XLSX file. Returns (dialogues, local_npcs) where
     dialogues is the list of dialogue tuples (same shape as 9D-sen4
@@ -306,6 +917,7 @@ def parse_xlsx(path, name2_to_chrid):
     are its answers (see MENU_OPS).
     """
     dialogues = []
+    talk_at, show_at = {}, {}  # Location -> its lines / its menu show
     menus = {}  # (op, menu id) -> {item value: text}
     stem = os.path.splitext(os.path.basename(path))[0]
     local_npcs = {}
@@ -379,7 +991,9 @@ def parse_xlsx(path, name2_to_chrid):
                 override = latched.get(char_id, '')
             pending_anon = ''
             char = ('id', char_id) if char_id is not None else None
-            dialogues.append((scene_idx, char, parts, 'chr', override, voice, current_func, seg_list))
+            d = (scene_idx, char, parts, 'chr', override, voice, current_func, seg_list)
+            dialogues.append(d)
+            talk_at.setdefault(int(first), []).append(d)
 
         elif op == 24:  # AnonymousTalk
             segments = _xlsx_segments(cells, header, want_chrid=False)
@@ -393,7 +1007,9 @@ def parse_xlsx(path, name2_to_chrid):
                 continue
             override = pending_anon
             pending_anon = ''
-            dialogues.append((scene_idx, None, parts, 'anon', override, voice, current_func, seg_list))
+            d = (scene_idx, None, parts, 'anon', override, voice, current_func, seg_list)
+            dialogues.append(d)
+            talk_at.setdefault(int(first), []).append(d)
 
         elif op == 29:  # SetChrName
             name = ''
@@ -431,14 +1047,21 @@ def parse_xlsx(path, name2_to_chrid):
                     items[last] += text
             elif sub == '4':
                 items = menus.pop(key, None)
+                menu_d = None
                 if items and is_game_menu(stem, current_func):
-                    dialogues.append((scene_idx, None, list(items.values()), 'menu',
-                                      '', None, current_func, []))
+                    menu_d = (scene_idx, None, list(items.values()), 'menu',
+                              '', None, current_func, [])
+                    dialogues.append(menu_d)
+                    BR_MENUS[id(menu_d)] = (menu_d, [int(v) if v.lstrip('-').isdigit() else None
+                                                     for v in items], list(items.values()))
+                var = cells[4] if len(cells) > 4 else ''
+                show_at[int(first)] = (int(var) if var.isdigit() else None, menu_d)
 
     # Drop adjacent voiced duplicates (same logic as 9D-sen4). Voice is
     # currently None for everything so this no-ops, but keep the block
     # so it activates once voice extraction is added.
     deduped = []
+    groups = []        # (kept line, [it and the copies dropped for it])
     prev_sig = None
     prev_voiced = False
     for d in dialogues:
@@ -450,6 +1073,7 @@ def parse_xlsx(path, name2_to_chrid):
         if char is not None and parts and is_voiced:
             sig = (scene, char, tuple(parts), dkind)
             if sig == prev_sig and prev_voiced:
+                prev_group[1].append(d)
                 continue
             prev_sig = sig
             prev_voiced = True
@@ -457,6 +1081,10 @@ def parse_xlsx(path, name2_to_chrid):
             prev_sig = None
             prev_voiced = False
         deduped.append(d)
+        groups.append((d, [d]))
+        if prev_voiced:
+            prev_group = groups[-1]
+    br_finish(path, talk_at, show_at, groups)
     return deduped, local_npcs
 
 
@@ -1076,6 +1704,7 @@ def main():
             talk_fb = talk_fallback(stem) if kind == 'talk' else None
 
             pairs = align_with_menus(en_d, jp_d)
+            menu_row, choice_at, pending = {}, {}, []
             unpaired = sum(1 for e, j in pairs if e is None or j is None)
             if unpaired:
                 print(f'WARN {kind}/{stem}: {unpaired} unpaired rows '
@@ -1092,8 +1721,12 @@ def main():
                         CHOICE_NAMES[1],
                         choice_search(jp_t[2] if jp_t else []),
                         choice_html(jp_t[2] if jp_t else []),
-                        '', '',
+                        '', '', None, None, None,
                     ])
+                    for t in (en_t, jp_t):
+                        if t is not None:
+                            menu_row[id(t)] = rownum
+                    choice_at[rownum] = (en_t, jp_t)
                     rownum += 1
                     continue
                 if en_t:
@@ -1177,7 +1810,18 @@ def main():
                     jp_html,
                     '', pc_icon,
                 ])
+                pending.append((rows[-1], en_t, jp_t))
                 rownum += 1
+            for row, en_t, jp_t in pending:
+                tag = br_resolve(en_t, jp_t, menu_row, choice_at)
+                # A marker above the menu it names would read as if the
+                # answer were picked before it was asked: leave those rows
+                # untagged (e.g. CS2 e7050's win lines, in a scene before
+                # the opponent menu).
+                if tag[0] is not None and int(tag[0].split(':')[0]) > int(row[3]):
+                    BR_STATS['before its menu'] += 1
+                    tag = [None, None, None]
+                row.extend(tag)
         print(f'done {kind}  rows={len(rows)}')
 
     # Active voice: one exchange per scene. The row's own portrait
@@ -1211,7 +1855,7 @@ def main():
                 jpn_chr,
                 clean_text([jp_text], ' '),
                 jp_html,
-                '', pc_icon,
+                '', pc_icon, None, None, None,
             ])
             rownum += 1
     print(f'done active voice  rows={rownum - 1}')
@@ -1220,10 +1864,15 @@ def main():
         f.write(f'delete from script where game_id = {GAME_ID};\n')
         for row in rows:
             f.write('insert into script (game_id, fname, scene, row, eng_chr_name, eng_search_text, '
-                    'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html) values\n')
-            f.write("('%s');\n" % "','".join(sql_escape(c) for c in row))
+                    'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+                    'branch_key, eng_branch_text, jpn_branch_text) values\n')
+            f.write('(%s);\n' % ','.join('null' if c is None else "'%s'" % sql_escape(c) for c in row))
 
     print(f'TOTAL = {len(rows)}')
+    tagged = [r for r in rows if r[12] is not None]
+    print(f'branches: tagged rows {len(tagged)}, menus with tags '
+          f'{len({(r[1], r[12].split(":")[0]) for r in tagged})}; ' + ', '.join(
+              f'{k} {v}' for k, v in sorted(BR_STATS.items())))
 
 
 if __name__ == '__main__':

@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import sys
+from collections import Counter
 
 FALCOM_ROOT = os.path.join(os.path.expanduser('~'), 'Documents', 'programming', 'Falcom')
 DATA_ROOT = os.path.join(FALCOM_ROOT, 'data', 'cs3')
@@ -250,6 +251,512 @@ def is_animation_trigger(parts):
     return False
 
 
+# --- Choice branches ----------------------------------------------------------
+# Dialogue that follows one answer of a choice menu gets branch_key
+# ('<row of the Choice row>:<answer indexes>') and the answer labels.
+# Each function is a flat list of steps: labels, Jump, If (jumps when its
+# condition is false), Switch, Return, variable writes, calls, menu shows and
+# talk lines. For each answer value the function is walked from the menu's
+# show with the result variable holding that value; a test that can't be
+# decided goes both ways. A line reached by only some answers, before the
+# paths rejoin (at a step every answer reaches), is tagged with them. A jump
+# back above the menu ends a path. A call into a function of this file is
+# followed when nothing else names that function (one call site). A line in
+# two menus' branches takes the innermost menu, else no tag. Anything the walk
+# can't read (an answer value that isn't a number, a test on the result it
+# can't work out) leaves the menu untagged.
+
+BR_TRUTHY = 'truthy'  # nonzero, value unknown
+BR_MAX_STATES = 200000
+
+
+class BrLost(Exception):
+    """A test on known values the walk can't compute."""
+
+
+def _br_cmp(f):
+    return lambda a, b: int(f(a, b))
+
+
+BR_BINARY = {
+    'Equ': _br_cmp(lambda a, b: a == b), 'Neq': _br_cmp(lambda a, b: a != b),
+    'Lss': _br_cmp(lambda a, b: a < b), 'Gtr': _br_cmp(lambda a, b: a > b),
+    'Leq': _br_cmp(lambda a, b: a <= b), 'Geq': _br_cmp(lambda a, b: a >= b),
+    'And': lambda a, b: a & b, 'Or': lambda a, b: a | b, 'Xor': lambda a, b: a ^ b,
+    'Add': lambda a, b: a + b, 'Sub': lambda a, b: a - b, 'Mul': lambda a, b: a * b,
+    'Nez64': lambda a, b: int(a != 0 and b != 0),
+}
+BR_UNARY = {'Ez': lambda a: int(a == 0), 'Neg': lambda a: -a, 'Not': lambda a: ~a}
+BR_ASSIGN = {'Nop': None, 'Add2': 'Add', 'Sub2': 'Sub', 'Mul2': 'Mul', 'And2': 'And',
+             'Or2': 'Or', 'Xor2': 'Xor'}
+
+
+def br_eval(tokens, env):
+    """Run an expression: tokens are ('n', int) push, ('v', var) push var,
+    ('?',) push unknown, ('op', name). Returns an int, BR_TRUTHY or None
+    (unknown); raises BrLost when known values meet an op it can't do."""
+    st = []
+    for t in tokens:
+        if t[0] == 'n':
+            st.append(t[1])
+        elif t[0] == 'v':
+            st.append(env.get(t[1]))
+        elif t[0] == '?':
+            st.append(None)
+        elif t[0] == '!':
+            raise BrLost('unreadable expression')
+        else:
+            op = t[1]
+            if op == 'Return':
+                break
+            if op in BR_UNARY:
+                if not st:
+                    raise BrLost(op)
+                a = st.pop()
+                if a is None:
+                    st.append(None)
+                elif a is BR_TRUTHY:
+                    st.append(0 if op == 'Ez' else None)
+                else:
+                    st.append(BR_UNARY[op](a))
+            elif op in BR_BINARY:
+                if len(st) < 2:
+                    raise BrLost(op)
+                b, a = st.pop(), st.pop()
+                if a is not None and a is not BR_TRUTHY and b is not None and b is not BR_TRUTHY:
+                    st.append(BR_BINARY[op](a, b))
+                elif op == 'Nez64' and (a == 0 or b == 0):
+                    st.append(0)
+                elif op == 'Nez64' and a is BR_TRUTHY and b is BR_TRUTHY:
+                    st.append(1)
+                elif op == 'Or' and (a is BR_TRUTHY or b is BR_TRUTHY
+                                     or (a not in (None, 0)) or (b not in (None, 0))):
+                    st.append(BR_TRUTHY)
+                elif op == 'And' and (a == 0 or b == 0):
+                    st.append(0)
+                else:
+                    st.append(None)
+            elif op in BR_ASSIGN:
+                # Assignment forms only make sense in br_assign; as a test
+                # they leave the stack as is.
+                pass
+            else:
+                if any(x is not None for x in st):
+                    raise BrLost(op)
+                return None
+    return st[-1] if st else None
+
+
+def br_assign(tokens, env, var):
+    """ExecExpressionWithVar: the last op before Return says how (Nop is =).
+    var None: a write to a variable it can't tell, which forgets them all."""
+    if var is None:
+        env.clear()
+        return
+    ops = [t[1] for t in tokens if t[0] == 'op' and t[1] != 'Return']
+    how = ops[-1] if ops else None
+    if how not in BR_ASSIGN:
+        env.pop(var, None)
+        return
+    try:
+        val = br_eval(tokens, env)
+    except BrLost:
+        val = None
+    if BR_ASSIGN[how] is not None:
+        old = env.get(var)
+        if val is None or old is None or val is BR_TRUTHY or old is BR_TRUTHY:
+            val = None
+        else:
+            val = BR_BINARY[BR_ASSIGN[how]](old, val)
+    if val is None:
+        env.pop(var, None)
+    else:
+        env[var] = val
+
+
+class BrFunc:
+    """One function's steps. Steps:
+      ('label', key) ('jump', key) ('if', tokens, key) ('return',)
+      ('switch', tokens, [(value, key), ...], default_key or None)
+      ('set', var, tokens) ('show', var, menu_or_None) ('call', name)
+      ('talk', dialogue)
+    """
+    def __init__(self, name):
+        self.name = name
+        self.steps = []
+        self.labels = {}
+
+    def add(self, step):
+        if step[0] == 'label':
+            self.labels.setdefault(step[1], len(self.steps))
+        self.steps.append(step)
+
+
+def br_walk(funcs, follow, fname, start, var, value, stop):
+    """Nodes (fname, index) reached from step `start` of fname with var ==
+    value, not entering nodes in `stop` nor jumping back to <= start in the
+    menu's own function. Returns the set of nodes."""
+    reached = set()
+    seen = set()
+    todo = [(fname, start + 1, ((var, value),), ())]
+    while todo:
+        fn, i, env_t, calls = todo.pop()
+        key = (fn, i, env_t, calls)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > BR_MAX_STATES:
+            raise BrLost('too many states')
+        f = funcs[fn]
+        if i >= len(f.steps):
+            if calls:
+                (rf, ri), calls = calls[-1], calls[:-1]
+                todo.append((rf, ri, env_t, calls))
+            continue
+        node = (fn, i)
+        if node in stop:
+            continue
+        reached.add(node)
+        step = f.steps[i]
+        kind = step[0]
+        env = dict(env_t)
+
+        def goto(k, env=env):
+            j = f.labels.get(k)
+            if j is None:
+                raise BrLost('jump target not found')
+            if not calls and fn == fname and j <= start:
+                return  # loops back above the menu
+            todo.append((fn, j, tuple(sorted(env.items())), calls))
+
+        def nxt(env=env, fn=fn, calls=calls):
+            todo.append((fn, i + 1, tuple(sorted(env.items())), calls))
+
+        if kind == 'jump':
+            goto(step[1])
+        elif kind == 'if':
+            c = br_eval(step[1], env)
+            if c is None:
+                nxt()
+                goto(step[2])
+            elif c is BR_TRUTHY or c != 0:
+                nxt()
+            else:
+                goto(step[2])
+        elif kind == 'switch':
+            c = br_eval(step[1], env)
+            if c is None or c is BR_TRUTHY:
+                for _v, k in step[2]:
+                    goto(k)
+                if step[3] is not None:
+                    goto(step[3])
+            else:
+                hit = [k for v, k in step[2] if v == c]
+                if hit:
+                    goto(hit[0])
+                elif step[3] is not None:
+                    goto(step[3])
+        elif kind == 'return':
+            if calls:
+                (rf, ri), rest = calls[-1], calls[:-1]
+                todo.append((rf, ri, tuple(sorted(env.items())), rest))
+        elif kind == 'set':
+            br_assign(step[2], env, step[1])
+            nxt()
+        elif kind == 'show':
+            if step[1] is not None:
+                env.pop(step[1], None)
+            nxt()
+        elif kind == 'call':
+            callee = step[1]
+            if (callee in follow and callee in funcs and callee != fn
+                    and all(c[0] != callee for c in calls) and len(calls) < 8):
+                todo.append((callee, 0, tuple(sorted(env.items())), calls + ((fn, i + 1),)))
+            else:
+                nxt()
+        else:
+            nxt()
+    return reached
+
+
+def br_head(funcs, fname, start, var, values):
+    """The steps after a menu's show that every answer runs before the first
+    test that sends answers different ways: these are not a rejoin."""
+    f = funcs[fname]
+    envs = {a: {var: a} for a in values}
+    head = set()
+    i = start + 1
+    while i < len(f.steps) and (fname, i) not in head:
+        head.add((fname, i))
+        step = f.steps[i]
+        kind = step[0]
+        if kind == 'jump':
+            j = f.labels.get(step[1])
+            if j is None or j <= start:
+                break
+            i = j
+            continue
+        if kind in ('if', 'switch'):
+            outs = set()
+            for env in envs.values():
+                c = br_eval(step[1], env)
+                if kind == 'if':
+                    if c is None:
+                        outs.add(None)
+                    elif c is BR_TRUTHY or c != 0:
+                        outs.add(i + 1)
+                    else:
+                        outs.add(f.labels.get(step[2]))
+                else:
+                    hit = [k for v, k in step[2] if v == c] if c not in (None, BR_TRUTHY) else None
+                    if hit is None:
+                        outs.add(None)
+                    else:
+                        outs.add(f.labels.get(hit[0] if hit else step[3]))
+            if len(outs) != 1 or None in outs:
+                break
+            j = outs.pop()
+            if j <= start:
+                break
+            i = j
+            continue
+        if kind in ('return', 'call'):
+            break
+        if kind == 'set':
+            for env in envs.values():
+                br_assign(step[2], env, step[1])
+        elif kind == 'show' and step[1] is not None:
+            for env in envs.values():
+                env.pop(step[1], None)
+        i += 1
+    return head
+
+
+def br_tag_file(funcs, follow, menus):
+    """funcs: name -> BrFunc; follow: names of functions with one call site;
+    menus: list of (fname, show_index, var, values, menu_dialogue).
+    Returns {id(dialogue): (dialogue, menu_dialogue, frozenset(values))} for
+    talk lines tagged with a proper subset of their menu's answers, and the
+    number of menus skipped as unreadable."""
+    cands = {}   # id(d) -> (d, [(menu_d, S)])
+    reach = {}   # id(menu_d) -> nodes in its branches
+    shows = {}   # id(menu_d) -> its show node
+    skipped = 0
+    for fname, si, var, values, menu_d in menus:
+        if (var is None or len(values) < 2 or len(set(values)) != len(values)
+                or not all(isinstance(v, int) for v in values)):
+            skipped += 1
+            continue
+        try:
+            first = {a: br_walk(funcs, follow, fname, si, var, a, frozenset()) for a in values}
+            join = frozenset(set.intersection(*first.values())
+                             - br_head(funcs, fname, si, var, values))
+            got = {a: br_walk(funcs, follow, fname, si, var, a, join) for a in values}
+        except BrLost:
+            skipped += 1
+            continue
+        allv = frozenset(values)
+        union = set().union(*got.values())
+        reach[id(menu_d)] = union
+        shows[id(menu_d)] = (fname, si)
+        for node in union:
+            step = funcs[node[0]].steps[node[1]]
+            if step[0] != 'talk':
+                continue
+            s = frozenset(a for a in values if node in got[a])
+            if s == allv:
+                continue
+            d = step[1]
+            cands.setdefault(id(d), (d, []))[1].append((menu_d, s))
+    out = {}
+    for key, (d, cs) in cands.items():
+        if len(cs) > 1:
+            inner = [c for c in cs
+                     if all(shows[id(c[0])] in reach[id(o[0])] for o in cs if o[0] is not c[0])]
+            if len(inner) != 1:
+                continue
+            cs = inner
+        out[key] = (d, cs[0][0], cs[0][1])
+    return out, skipped
+
+
+def br_merge_dups(tags, groups, menu_values):
+    """The voiced-duplicate dedup keeps one line of a run of branch copies:
+    it gets the union of the copies' answers, and no tag unless every copy
+    has one from the same menu and the union is not every answer."""
+    out = {}
+    for kept, copies in groups:
+        ts = [tags.get(id(c)) for c in copies]
+        if any(t is None for t in ts) or len({id(t[1]) for t in ts}) != 1:
+            continue
+        menu_d = ts[0][1]
+        s = frozenset().union(*(t[2] for t in ts))
+        if s == frozenset(menu_values[id(menu_d)][1]):
+            continue
+        out[id(kept)] = (kept, menu_d, s)
+    return out
+
+
+def br_labels(menu_values, menu_d, s, newline_clean):
+    """Display indexes and label of answer values s in one language's
+    Choice row: None if a value has no shown answer, [] if no answers."""
+    if menu_d is None:
+        return None
+    _m, values, texts = menu_values[id(menu_d)]
+    idx_of, shown = {}, []
+    for v, t in zip(values, texts):
+        c = newline_clean(t)
+        if c:
+            idx_of[v] = len(shown)
+            shown.append(c)
+    if not shown:
+        return []
+    if any(v not in idx_of for v in s):
+        return None
+    idx = sorted(idx_of[v] for v in s)
+    if len(idx) == len(shown):
+        return None
+    return idx, ' / '.join(shown[i] for i in idx)
+
+
+def _br_const(node):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+
+
+def br_tokens(node):
+    """A Decompiler2 expression tuple as br_eval tokens."""
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        return [('?',)]
+    out = []
+    for e in node.elts:
+        if isinstance(e, ast.Attribute):
+            out.append(('?',) if e.attr == 'Rand' else ('op', e.attr))
+        elif isinstance(e, ast.Tuple) and e.elts and isinstance(e.elts[0], ast.Attribute):
+            op = e.elts[0].attr
+            val = _br_const(e.elts[1]) if len(e.elts) > 1 else None
+            if op == 'PushLong' and isinstance(val, int):
+                out.append(('n', val))
+            elif op == 'PushVar' and isinstance(val, int):
+                out.append(('v', val))
+            else:
+                out.append(('?',))
+        else:
+            out.append(('?',))
+    return out
+
+
+def br_step(call):
+    """The walk step for a statement-level call, or None if it has none."""
+    name, a = call.func.id, call.args
+    if name == 'label' and a:
+        return ('label', _br_const(a[0]))
+    if name == 'Jump' and a:
+        return ('jump', _br_const(a[0]))
+    if name == 'If' and len(a) >= 2:
+        return ('if', br_tokens(a[0]), _br_const(a[1]))
+    if name == 'Switch' and a:
+        cases, default = [], None
+        for c in a[1:]:
+            c = _br_const(c)
+            if not (isinstance(c, tuple) and len(c) == 2):
+                return ('switch', [('?',)], cases, default)
+            if c[0] == -1:
+                default = c[1]
+            else:
+                cases.append(c)
+        return ('switch', br_tokens(a[0]), cases, default)
+    if name == 'ExecExpressionWithVar' and len(a) >= 2:
+        var = _br_const(a[0])
+        return ('set', var if isinstance(var, int) else None, br_tokens(a[1]))
+    if name == 'Call' and len(a) >= 2 and isinstance(a[0], ast.Attribute) and a[0].attr == 'Current':
+        return ('call', _br_const(a[1]))
+    if name == 'Return':
+        return ('return',)
+    return None
+
+
+def br_show_var(name, args):
+    """The variable a menu show stores the picked answer's value in."""
+    i = 2 if name == 'OP_75' else 1
+    v = _br_const(args[i]) if len(args) > i else None
+    return v if isinstance(v, int) else None
+
+
+BR_NAME_COUNTS = {}
+
+
+def br_name_counts(path):
+    """How often each quoted name appears in all scripts of path's language
+    (scena and talk): a function named only by its definition and one call
+    has a single call site."""
+    lang = os.path.basename(os.path.dirname(path))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+    if (root, lang) not in BR_NAME_COUNTS:
+        counts = Counter()
+        for kind in ('scena', 'talk'):
+            d = os.path.join(root, kind, lang)
+            if not os.path.isdir(d):
+                continue
+            for entry in os.listdir(d):
+                if entry.endswith('.py') and ' ' not in entry:
+                    with open(os.path.join(d, entry), encoding='utf-8') as f:
+                        counts.update(BR_QUOTED_RE.findall(f.read()))
+        BR_NAME_COUNTS[(root, lang)] = counts
+    return BR_NAME_COUNTS[(root, lang)]
+
+
+BR_QUOTED_RE = re.compile(r"'([A-Za-z_]\w*)'")
+BR_TAGS = {}    # id(dialogue) -> (dialogue, menu dialogue, answer values)
+BR_MENUS = {}   # id(menu dialogue) -> (menu dialogue, values, texts)
+BR_STATS = Counter()
+
+
+def br_finish(path, br_funcs, br_calls, br_menus, groups):
+    """Tag one parsed file's lines (into BR_TAGS)."""
+    names = br_name_counts(path)
+    follow = {n for n, k in br_calls.items() if k == 1 and n in br_funcs and names[n] == 2}
+    tags, skipped = br_tag_file(br_funcs, follow, br_menus)
+    BR_STATS['menus unreadable'] += skipped
+    BR_TAGS.update(br_merge_dups(tags, groups, BR_MENUS))
+
+
+def br_side(t):
+    info = BR_TAGS.get(id(t)) if t is not None else None
+    return info if info is not None and info[0] is t else None
+
+
+def br_resolve(en_t, jp_t, menu_row, choice_at):
+    """branch_key, eng_branch_text, jpn_branch_text for one output row."""
+    none = [None, None, None]
+    e, j = br_side(en_t), br_side(jp_t)
+    if e is None and j is None:
+        return none
+    if en_t is not None and jp_t is not None:
+        if e is None or j is None or e[2] != j[2] \
+                or menu_row.get(id(e[1])) != menu_row.get(id(j[1])):
+            BR_STATS['EN/JP disagree'] += 1
+            return none
+    tag = e or j
+    row = menu_row.get(id(tag[1]))
+    if row is None:
+        BR_STATS['menu without row'] += 1
+        return none
+    clean = lambda t: clean_text([t], '<br/>')
+    sides = [br_labels(BR_MENUS, m, tag[2], clean) if m is not None else []
+             for m in choice_at[row]]
+    if any(s is None for s in sides) or not any(sides):
+        BR_STATS['answers not shown'] += 1
+        return none
+    idx = [s[0] for s in sides if s]
+    if any(i != idx[0] for i in idx):
+        BR_STATS['EN/JP answer order differs'] += 1
+        return none
+    return [f'{row}:' + ','.join(map(str, idx[0]))] + [s[1] if s else None for s in sides]
+
+
 def _iter_calls_in_order(node):
     """Yield Call nodes from an AST subtree in source (depth-first) order.
     Preserves source order so OP_27 overrides attach to the next dialogue."""
@@ -289,6 +796,7 @@ def parse_script(path, chr_key_to_id):
     createchr_names = {}
     scene_idx = -1
     stem = os.path.splitext(os.path.basename(path))[0]
+    br_funcs, br_calls, br_menus = {}, Counter(), []
     for node in tree.body:
         if not (isinstance(node, ast.FunctionDef) and _is_scena_code_decorated(node)):
             continue
@@ -296,84 +804,107 @@ def parse_script(path, chr_key_to_id):
         latched = {}       # chr_id -> name (persists until re-overwritten)
         pending_anon = ''  # OP_27 with 0xFFFF: consumed by next dialogue
         menus = {}         # menu id -> {item value: text}
-        for call in _iter_calls_in_order(node):
-            if not isinstance(call.func, ast.Name):
+        bf = BrFunc(node.name)
+        br_funcs[node.name] = bf
+        for st in node.body:
+            if isinstance(st, ast.Return):
+                bf.add(('return',))
                 continue
-            name = call.func.id
-            if name == 'OP_27' and len(call.args) >= 2:
-                n_arg, id_arg = call.args[0], call.args[1]
-                if not (isinstance(n_arg, ast.Constant) and isinstance(n_arg.value, str)):
+            if (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Name)):
+                step = br_step(st.value)
+                if step is not None:
+                    bf.add(step)
+                    if step[0] == 'call':
+                        br_calls[step[1]] += 1
+            for call in _iter_calls_in_order(st):
+                if not isinstance(call.func, ast.Name):
                     continue
-                sval = n_arg.value
-                if isinstance(id_arg, ast.Constant) and isinstance(id_arg.value, int):
-                    if id_arg.value in (0xFFFF, 0xFFFE):
-                        # Single-shot anonymous label; an empty name is a
-                        # no-op (pending_anon is cleared by the next line).
-                        if sval.strip():
-                            pending_anon = sval
-                    elif sval.strip():
-                        latched[id_arg.value] = sval
-                    else:
-                        # Empty name = reset this chr_id's latch to the
-                        # real t_name; clear it instead of ignoring it.
-                        latched.pop(id_arg.value, None)
-            elif name == 'ChrTalk' and len(call.args) >= 3:
-                char = _parse_char_arg(call.args[0])
-                segments = _extract_segments(call.args[2])
-                parts = [s for _, ps in segments for s in ps]
-                # CS3 has debug ChrTalk calls whose only text is an animation
-                # token (e.g. ChrTalk(0x0451, ..., ('AniEvSitSian', TxtCtl.Enter))).
-                # Filter them the same way as anonymous Talk().
-                if is_animation_trigger(parts):
+                name = call.func.id
+                if name == 'OP_27' and len(call.args) >= 2:
+                    n_arg, id_arg = call.args[0], call.args[1]
+                    if not (isinstance(n_arg, ast.Constant) and isinstance(n_arg.value, str)):
+                        continue
+                    sval = n_arg.value
+                    if isinstance(id_arg, ast.Constant) and isinstance(id_arg.value, int):
+                        if id_arg.value in (0xFFFF, 0xFFFE):
+                            # Single-shot anonymous label; an empty name is a
+                            # no-op (pending_anon is cleared by the next line).
+                            if sval.strip():
+                                pending_anon = sval
+                        elif sval.strip():
+                            latched[id_arg.value] = sval
+                        else:
+                            # Empty name = reset this chr_id's latch to the
+                            # real t_name; clear it instead of ignoring it.
+                            latched.pop(id_arg.value, None)
+                elif name == 'ChrTalk' and len(call.args) >= 3:
+                    char = _parse_char_arg(call.args[0])
+                    segments = _extract_segments(call.args[2])
+                    parts = [s for _, ps in segments for s in ps]
+                    # CS3 has debug ChrTalk calls whose only text is an animation
+                    # token (e.g. ChrTalk(0x0451, ..., ('AniEvSitSian', TxtCtl.Enter))).
+                    # Filter them the same way as anonymous Talk().
+                    if is_animation_trigger(parts):
+                        pending_anon = ''
+                        continue
+                    voice = next((v for v, _ in segments if v is not None), None)
+                    override = pending_anon
+                    if not override and char is not None:
+                        chrid = char[1] if char[0] == 'id' else chr_key_to_id.get(char[1])
+                        if chrid is not None:
+                            override = latched.get(chrid, '')
                     pending_anon = ''
-                    continue
-                voice = next((v for v, _ in segments if v is not None), None)
-                override = pending_anon
-                if not override and char is not None:
-                    chrid = char[1] if char[0] == 'id' else chr_key_to_id.get(char[1])
-                    if chrid is not None:
-                        override = latched.get(chrid, '')
-                pending_anon = ''
-                dialogues.append((scene_idx, char, parts, 'chr', override, voice, segments))
-            elif name == 'Talk' and len(call.args) >= 2:
-                segments = _extract_segments(call.args[1])
-                parts = [s for _, ps in segments for s in ps]
-                if is_animation_trigger(parts):
+                    d = (scene_idx, char, parts, 'chr', override, voice, segments)
+                    dialogues.append(d)
+                    bf.add(('talk', d))
+                elif name == 'Talk' and len(call.args) >= 2:
+                    segments = _extract_segments(call.args[1])
+                    parts = [s for _, ps in segments for s in ps]
+                    if is_animation_trigger(parts):
+                        pending_anon = ''
+                        continue
+                    voice = next((v for v, _ in segments if v is not None), None)
+                    override = pending_anon
                     pending_anon = ''
-                    continue
-                voice = next((v for v, _ in segments if v is not None), None)
-                override = pending_anon
-                pending_anon = ''
-                dialogues.append((scene_idx, None, parts, 'anon', override, voice, segments))
-            elif name == 'CreateChr' and len(call.args) >= 3:
-                char = _parse_char_arg(call.args[0])
-                if char is None:
-                    continue
-                name_node = call.args[2]
-                if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
-                    display = name_node.value
-                    if display:
-                        createchr_names.setdefault(char, display)
-            elif name in MENU_CALLS:
-                event = menu_event(name, call.args)
-                if event is None:
-                    continue
-                if event[0] == 'create':
-                    menus[event[1]] = {}
-                elif event[0] == 'show':
-                    items = menus.pop(event[1], None)
-                    if items and is_game_menu(stem, node.name):
-                        dialogues.append((scene_idx, None, list(items.values()), 'menu', '', None, []))
-                elif isinstance(event[2], str):
-                    items = menus.setdefault(event[1], {})
-                    items.pop(event[3], None)
-                    items[event[3]] = event[2]
+                    d = (scene_idx, None, parts, 'anon', override, voice, segments)
+                    dialogues.append(d)
+                    bf.add(('talk', d))
+                elif name == 'CreateChr' and len(call.args) >= 3:
+                    char = _parse_char_arg(call.args[0])
+                    if char is None:
+                        continue
+                    name_node = call.args[2]
+                    if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
+                        display = name_node.value
+                        if display:
+                            createchr_names.setdefault(char, display)
+                elif name in MENU_CALLS:
+                    event = menu_event(name, call.args)
+                    if event is None:
+                        continue
+                    if event[0] == 'create':
+                        menus[event[1]] = {}
+                    elif event[0] == 'show':
+                        items = menus.pop(event[1], None)
+                        menu_d, var = None, br_show_var(name, call.args)
+                        if items and is_game_menu(stem, node.name):
+                            menu_d = (scene_idx, None, list(items.values()), 'menu', '', None, [])
+                            dialogues.append(menu_d)
+                            BR_MENUS[id(menu_d)] = (menu_d, list(items), list(items.values()))
+                            br_menus.append((node.name, len(bf.steps), var, list(items), menu_d))
+                        bf.add(('show', var, menu_d))
+                    elif isinstance(event[2], str):
+                        items = menus.setdefault(event[1], {})
+                        items.pop(event[3], None)
+                        items[event[3]] = event[2]
 
     # Drop adjacent voiced duplicates: branching Jump/label structure
     # emits the same logical line N times across alternate branches (only
     # one runs at runtime). Same heuristic as Reverie — only dedup when
     # both prev and current carry voice IDs.
     deduped = []
+    groups = []        # (kept line, [it and the copies dropped for it])
     prev_sig = None
     prev_voiced = False
     for d in dialogues:
@@ -385,6 +916,7 @@ def parse_script(path, chr_key_to_id):
         if char is not None and parts and is_voiced:
             sig = (scene, char, tuple(parts), dkind)
             if sig == prev_sig and prev_voiced:
+                prev_group[1].append(d)
                 continue
             prev_sig = sig
             prev_voiced = True
@@ -392,6 +924,10 @@ def parse_script(path, chr_key_to_id):
             prev_sig = None
             prev_voiced = False
         deduped.append(d)
+        groups.append((d, [d]))
+        if prev_voiced:
+            prev_group = groups[-1]
+    br_finish(path, br_funcs, br_calls, br_menus, groups)
     return deduped, createchr_names
 
 
@@ -966,6 +1502,7 @@ def main():
             talk_fb = talk_fallback(stem) if kind == 'talk' else None
 
             pairs = align_with_menus(en_d, jp_d)
+            menu_row, choice_at, pending = {}, {}, []
             unpaired = sum(1 for e, j in pairs if e is None or j is None)
             if unpaired:
                 print(f'WARN {kind}/{stem}: {unpaired} unpaired rows '
@@ -982,8 +1519,12 @@ def main():
                         CHOICE_NAMES[1],
                         choice_search(jp_t[2] if jp_t else []),
                         choice_html(jp_t[2] if jp_t else []),
-                        '', '',
+                        '', '', None, None, None,
                     ])
+                    for t in (en_t, jp_t):
+                        if t is not None:
+                            menu_row[id(t)] = rownum
+                    choice_at[rownum] = (en_t, jp_t)
                     rownum += 1
                     continue
                 if en_t:
@@ -1032,7 +1573,18 @@ def main():
                     jp_html,
                     '', pc_icon,
                 ])
+                pending.append((rows[-1], en_t, jp_t))
                 rownum += 1
+            for row, en_t, jp_t in pending:
+                tag = br_resolve(en_t, jp_t, menu_row, choice_at)
+                # A marker above the menu it names would read as if the
+                # answer were picked before it was asked: leave those rows
+                # untagged (e.g. CS2 e7050's win lines, in a scene before
+                # the opponent menu).
+                if tag[0] is not None and int(tag[0].split(':')[0]) > int(row[3]):
+                    BR_STATS['before its menu'] += 1
+                    tag = [None, None, None]
+                row.extend(tag)
         print(f'done {kind}  rows={len(rows)}')
 
     # Active voice: one exchange per scene. The row's own portrait
@@ -1065,7 +1617,7 @@ def main():
                 jpn_chr,
                 clean_text([jp_text], ' '),
                 jp_html,
-                '', pc_icon,
+                '', pc_icon, None, None, None,
             ])
             rownum += 1
     print(f'done active voice  rows={rownum - 1}')
@@ -1074,10 +1626,15 @@ def main():
         f.write(f'delete from script where game_id = {GAME_ID};\n')
         for row in rows:
             f.write('insert into script (game_id, fname, scene, row, eng_chr_name, eng_search_text, '
-                    'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html) values\n')
-            f.write("('%s');\n" % "','".join(sql_escape(c) for c in row))
+                    'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+                    'branch_key, eng_branch_text, jpn_branch_text) values\n')
+            f.write('(%s);\n' % ','.join('null' if c is None else "'%s'" % sql_escape(c) for c in row))
 
     print(f'TOTAL = {len(rows)}')
+    tagged = [r for r in rows if r[12] is not None]
+    print(f'branches: tagged rows {len(tagged)}, menus with tags '
+          f'{len({(r[1], r[12].split(":")[0]) for r in tagged})}; ' + ', '.join(
+              f'{k} {v}' for k, v in sorted(BR_STATS.items())))
 
 
 if __name__ == '__main__':
