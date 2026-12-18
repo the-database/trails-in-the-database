@@ -16,8 +16,15 @@ Dialogue is opcode 0x8126 (character id, five numbers, lines) and 0x81ca
 (a passer-by's remark: character id, line). 0x803f sets the name shown for
 the boxes that follow ('' restores the speakers' own names, ' ' shows none)
 and 0x8191 renames a character for the rest of the scene (the Monstrum: 白猫 /
-White Cat). Choices, notices and item messages are other opcodes and are
-left out, as in the other extractors.
+White Cat). A choice is 0x8035 (a new menu), 0x8036 (condition, answer) per
+answer and 0x8037, which shows it, or in cutscenes the answers between calls
+(0x814f) of system:MayaImposeBegin and MayaImposeEnd, which shows them: one
+row there, spoken by "Choice" (選択肢), every answer listed (CHOICE_HTML).
+Yes/no prompts, 0x8039 and 0x80d2 (an int, the question, ...), are rows
+too, the question as the title: their answers are the game's own (YES_NO),
+not in the script. The menus of developer test functions that nothing calls
+(DEBUG_MENU_FUNC_RE) are left out, as are notices and item messages (other
+opcodes).
 
 A character's name is, in order: the name 0x803f set; its 0x8191 name; none
 for `UNDEF` (narration); the party's (`text/pc.tbl`); the name 0x81ce gives
@@ -85,6 +92,17 @@ RUBY_ENC = 'cp932'
 
 OP_TALK, OP_REMARK, OP_SET_NAME, OP_RENAME, OP_CREATE = 0x8126, 0x81ca, 0x803f, 0x8191, 0x81ce
 OP_FIXED6 = 0x8086
+OP_MENU, OP_CHOICE, OP_SHOW_MENU = 0x8035, 0x8036, 0x8037
+OP_CALL = 0x814f
+IMPOSE_BEGIN, IMPOSE_END = 'system:MayaImposeBegin', 'system:MayaImposeEnd'
+CHOICE = '\0choice'     # the character id of a choice's row
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
+OP_YES_NO = (0x8039, 0x80d2)
+YES_NO = {'en': ('Yes', 'No'), 'ja': ('はい', 'いいえ')}
+# talk_sub's Shop_Talk_test_<name>: copies of the shop menu no script calls.
+DEBUG_MENU_FUNC_RE = re.compile(r'Shop_Talk_test_')
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR, ARG_LINES = 0x82dd, 0x82de, 0x82df, 0x82e0, 0x2020
 SKIP_FILE_RE = re.compile(r'^(tes|test|inccc)')
 NARRATION = 'UNDEF'
@@ -412,9 +430,21 @@ def main():
 
     def boxes(cmds, lang, stem, func):
         """[(character id, speaker or None, lines)] of one function."""
-        out, set_name, renames = [], None, {}
+        out, set_name, renames, menu = [], None, {}, []
+        menus = not DEBUG_MENU_FUNC_RE.match(func)
         for op, args in cmds:
-            if op == OP_SET_NAME and args and isinstance(args[0], str):
+            call = args[0] if op == OP_CALL and args else None
+            if op == OP_MENU or call == IMPOSE_BEGIN:
+                menu = []
+            elif op == OP_CHOICE:
+                menu += [a for a in args[1:] if isinstance(a, str)]
+            elif (op == OP_SHOW_MENU or call == IMPOSE_END) and menu:
+                if menus:
+                    out.append((CHOICE, CHOICE_NAMES[lang == 'ja'], ('', menu)))
+                menu = []
+            elif op in OP_YES_NO and menus and len(args) >= 2 and isinstance(args[1], str):
+                out.append((CHOICE, CHOICE_NAMES[lang == 'ja'], (args[1], YES_NO[lang])))
+            elif op == OP_SET_NAME and args and isinstance(args[0], str):
                 set_name = None if args[0] == '' else args[0].strip(' \u3000')
             elif op == OP_RENAME and len(args) >= 2 and isinstance(args[1], str):
                 renames[args[0]] = args[1]
@@ -433,17 +463,32 @@ def main():
     rows = []
     faces = []      # per row: (face code or None, Japanese name, English name)
 
+    def render_choice(choice, lang):
+        """A (title or '', [answers]) -> (html, search)."""
+        title, answers = choice or ('', [])
+        title_html, title = render([title], lang) if title else ('', '')
+        answers = [a for a in (render([x], lang) for x in answers) if a[1]]
+        if not answers:
+            return '', ''
+        return (CHOICE_HTML.format((CHOICE_TITLE_HTML.format(title_html) if title else '')
+                                   + ''.join(f'<div>{h}</div>' for h, _ in answers)),
+                (title + ' ' if title else '') + ' / '.join(t for _, t in answers))
+
     def add(fname, scene, row, cid, je, en_lines, ja_lines):
         (jname, eng) = je
-        en_html, en_search = render(en_lines, 'en')
-        ja_html, ja_search = render(ja_lines, 'ja')
+        if cid == CHOICE:
+            en_html, en_search = render_choice(en_lines, 'en')
+            ja_html, ja_search = render_choice(ja_lines, 'ja')
+        else:
+            en_html, en_search = render(en_lines, 'en')
+            ja_html, ja_search = render(ja_lines, 'ja')
         if not en_search and not ja_search:
             return row
         if cid != NARRATION and not (jname and eng):
             unknown[cid] += 1
         row += 1
-        m = FACE_CODE_RE.search(' '.join(ja_lines))
-        faces.append((m.group(1) if m else None, jname or '', eng or ''))
+        m = FACE_CODE_RE.search(' '.join(ja_lines)) if cid != CHOICE else None
+        faces.append((m.group(1) if m else None, jname or '', eng or '', cid == CHOICE))
         rows.append((GAME_ID, fname, scene, row, eng or '', en_search, en_html,
                      jname or '', ja_search, ja_html, '', ''))
         return row
@@ -499,7 +544,7 @@ def main():
 
     by_name = collections.defaultdict(collections.Counter)
     face_names = collections.defaultdict(collections.Counter)
-    for code, jname, eng in faces:
+    for code, jname, eng, _choice in faces:
         if code and f'f_{code}' in have:
             by_name[jname][code] += 1
             face_names[code][is_monstrum(jname, eng)] += 1
@@ -507,7 +552,9 @@ def main():
     # A face is a Monstrum's if most of its lines are spoken under a Monstrum name.
     monstrum_face = {code: c[True] > c[False] for code, c in face_names.items()}
 
-    def portrait(code, jname, eng):
+    def portrait(code, jname, eng, choice):
+        if choice:
+            return None, None
         if code and f'f_{code}' in have:
             source = 'the box\'s face'
         elif jname in default_face:

@@ -26,6 +26,17 @@ file gives it. 268435454 is a free slot that only ever speaks under such a
 name. 1048577 means whoever the player is talking to (mostly shopkeepers);
 it has no fixed name.
 
+A choice is one row, spoken by "Choice" (選択肢), every answer listed
+(CHOICE_HTML), where the menu opens. Scripts build menus two ways: with the
+prelude's helpers (MENU_HELPERS: `M_SELECTION_CHR(x, y, "answer", ...)`,
+`M_MENU_YESNO_OPEN("question", "Yes", "No")`, the shop menu `M_SHOP`, ...),
+or directly: `menu_create(menu, ..)`, `system[15,2](menu, n, "", "answer")`
+per answer (some inside if blocks), `menu_open(menu, ..)`, and for a yes/no
+prompt `system[15,37](menu, "question")`. A question is the row's title.
+Menus with an answer or question made at run time (fish names, the item
+being used) are left out, as are developer menus: those of test functions
+(DEBUG_MENU_FUNC_RE: chapter select, section jumps, a test shop) and debug
+answers (DEBUG_ANSWER_RE).
 `system[5,4]` message boxes (rewards, unlock notices, debug text) are not
 dialogue and are left out, as in the Trails extractors. So is the in-script
 copy of field banter (`system[5,22]`); the active voice table has all of it
@@ -109,6 +120,33 @@ FN_HEADER_RE = re.compile(r'(?m)^fn\s+(\w+)\s*\(')
 DIALOGUE_CALL_RE = re.compile(r'\bsystem\s*\[\s*5\s*,\s*11\s*\]\s*\(')
 DISPLAY_NAME_CALL_RE = re.compile(r'\bchr_set_display_name\s*\(')
 MAYA_LOAD_RE = re.compile(r'\bevent_pre_edited_maya_scene_load\s*\(\s*"(\w+)"')
+MENU_CREATE_RE = re.compile(r'\bmenu_create\s*\(')
+MENU_ADD_RE = re.compile(r'\bsystem\s*\[\s*15\s*,\s*2\s*\]\s*\(')
+MENU_TITLE_RE = re.compile(r'\bsystem\s*\[\s*15\s*,\s*37\s*\]\s*\(')
+MENU_OPEN_RE = re.compile(r'\bmenu_open\s*\(')
+# The prelude's menu helpers: (argument index of the question or None,
+# argument indices of the answers, answers the helper itself adds).
+MENU_HELPERS = {
+    'M_SELECTION': (None, (1, 2, 3, 4), ()),
+    'M_SELECTION_CHR': (None, (2, 3, 4, 5), ()),
+    'M_SELECTION_CHR_ENABLE_CANCEL': (None, (2, 3, 4, 5), ()),
+    'M_SELECTION_CHR_NO_CURSOR': (None, (2, 3, 4, 5), ()),
+    'M_SELECTION_SYS': (None, (2, 3, 4, 5), ()),
+    'M_SELECTION_CHR_VOICE': (None, (2, 4, 6, 8), ()),
+    'M_MENU_YESNO_OPEN': (0, (1, 2), ()),
+    'M_MENU_3CHOICES_OPEN': (0, (1, 2, 3), ()),
+    # Its last answer is the prelude's own string, per language.
+    'M_SHOP': (None, (1, 6, 11, 16, 21), ('QUIT',)),
+}
+SHOP_QUIT = {'ja': 'やめる', 'en': 'Quit'}
+MENU_HELPER_RE = re.compile(r'(?<!fn )\b(' + '|'.join(sorted(MENU_HELPERS, key=len, reverse=True))
+                            + r')\s*\(')
+DEBUG_MENU_FUNC_RE = re.compile(r'test', re.I)
+DEBUG_ANSWER_RE = re.compile(r'デバッグ|debug', re.I)
+CHOICE = 'choice'       # the chrId of a choice
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
 # `var var1 = 2;` or `var1 = 2;`: cutscenes keep the speaker in a variable.
 VAR_ASSIGN_RE = re.compile(r'(?<![\w.])(?:var\s+)?(var\d+)\s*=\s*(\d+)\s*;')
 
@@ -323,19 +361,58 @@ def _decode_dialogue(args):
     return (chr_id, lines, voice) if lines else None
 
 
-def parse_script(path, maya_dir, unknown_maya):
+def _menu_text(args):
+    """The text of literal string arguments (int 10 is a line break), or
+    None if any is computed."""
+    out = []
+    for a in args:
+        v = _const(a)
+        if v == 10:
+            out.append('\n')
+        elif isinstance(v, str):
+            out.append(v)
+        else:
+            return None
+    return ''.join(out)
+
+
+def _helper_menu(name, args, lang):
+    """(title or None, [answers]) of a menu helper call, or None if an
+    answer or the question is computed."""
+    title_at, answer_at, extra = MENU_HELPERS[name]
+    title = None
+    if title_at is not None:
+        title = _menu_text(args[title_at:title_at + 1]) if len(args) > title_at else None
+        if title is None:
+            return None
+    answers = []
+    for i in answer_at:
+        if i < len(args):
+            v = _const(args[i])
+            if not isinstance(v, str):
+                return None
+            answers.append(v)
+    answers += [SHOP_QUIT[lang] for x in extra if x == 'QUIT']
+    return title, [a for a in answers if not DEBUG_ANSWER_RE.search(a)]
+
+
+def parse_script(path, maya_dir, unknown_maya, lang):
     """Dialogue of one .ing file as (scene, chrId, lines, voice, name):
     scene is the top-level function's index, name the display name in force
     ('' for none). Names latch per scene; ids the scene doesn't name take the
     file's own name for them, if the file gives exactly one. A speaker held
     in a variable takes the number last assigned to it in the scene. A
-    pre-built cutscene contributes its subtitles where the script loads it."""
+    pre-built cutscene contributes its subtitles where the script loads it.
+    A menu is (scene, CHOICE, (title or None, [answers]), None, '')."""
     src = LABEL_RE.sub('', path.read_text(encoding='utf-8'))
-    events: list = [(m.start(), 'fn', None) for m in FN_HEADER_RE.finditer(src)]
+    events: list = [(m.start(), 'fn', m.group(1)) for m in FN_HEADER_RE.finditer(src)]
     events += [(m.start(), 'assign', (m.group(1), int(m.group(2))))
                for m in VAR_ASSIGN_RE.finditer(src)]
     events += [(m.start(), 'maya', m.group(1)) for m in MAYA_LOAD_RE.finditer(src)]
-    for kind, regex in (('dialogue', DIALOGUE_CALL_RE), ('set_name', DISPLAY_NAME_CALL_RE)):
+    for kind, regex in (('dialogue', DIALOGUE_CALL_RE), ('set_name', DISPLAY_NAME_CALL_RE),
+                        ('menu_create', MENU_CREATE_RE), ('menu_add', MENU_ADD_RE),
+                        ('menu_title', MENU_TITLE_RE), ('menu_open', MENU_OPEN_RE),
+                        ('menu_helper', MENU_HELPER_RE)):
         for m in regex.finditer(src):
             end = _find_balanced(src, m.end() - 1)
             if end != -1:
@@ -345,10 +422,17 @@ def parse_script(path, maya_dir, unknown_maya):
     file_names = collections.defaultdict(set)
     out = []
     scene, latched, variables = -1, {}, {}
+    menus, debug = {}, False   # menu id -> [title, answers, computed, its row]
+
+    def menu(args):
+        mid = _const(args[0]) if args else None
+        return menus.setdefault(mid, [None, [], False, None])
+
     for _pos, kind, payload in events:
         if kind == 'fn':
             scene += 1
             latched, variables = {}, {}
+            menus, debug = {}, bool(DEBUG_MENU_FUNC_RE.search(payload))
             continue
         if kind == 'assign':
             variables[payload[0]] = payload[1]
@@ -360,6 +444,35 @@ def parse_script(path, maya_dir, unknown_maya):
             continue
         args = _call_args(payload) if scene >= 0 else None
         if args is None:
+            continue
+        if kind.startswith('menu_'):
+            if debug:
+                continue
+            if kind == 'menu_helper':
+                m = _helper_menu(MENU_HELPER_RE.match(payload).group(1), args, lang)
+                if m:
+                    out.append([scene, CHOICE, m, None, ''])
+            elif kind == 'menu_create':
+                menus.pop(_const(args[0]) if args else None, None)
+            elif kind == 'menu_add':
+                m = menu(args)
+                text = _menu_text(args[3:4]) if len(args) >= 4 else None
+                if text is None:
+                    m[2] = True
+                elif text and not DEBUG_ANSWER_RE.search(text):
+                    m[1].append(text)
+            elif kind == 'menu_title':
+                m = menu(args)
+                m[0] = _menu_text(args[1:])
+                if m[0] is None:
+                    m[2] = True
+                if m[3] is not None:
+                    m[3][2] = (m[0], m[1]) if not m[2] else None
+            elif kind == 'menu_open':
+                m = menu(args)
+                if m[1] and m[3] is None:
+                    m[3] = [scene, CHOICE, (m[0], m[1]) if not m[2] else None, None, '']
+                    out.append(m[3])
             continue
         if kind == 'set_name':
             if len(args) >= 2:
@@ -378,6 +491,7 @@ def parse_script(path, maya_dir, unknown_maya):
             if isinstance(cid, str):
                 cid = variables.get(cid)
             out.append([scene, cid, lines, voice, latched.get(cid)])
+    out = [d for d in out if d[1] != CHOICE or d[2] is not None]
     for d in out:
         if d[4] is None:
             names = file_names.get(d[1], ())
@@ -450,6 +564,20 @@ def render(lines, html):
     return text.strip()
 
 
+def render_choice(choice, html):
+    """A menu's (title or None, [answers]) -> html (CHOICE_HTML) or search
+    text; '' if it has no answer."""
+    title, answers = choice or (None, [])
+    answers = [a for a in (render([clean_line(x)], html) for x in answers) if a]
+    if not answers:
+        return ''
+    title = render([x for x in map(clean_line, (title or '').split('\n')) if x], html)
+    if html:
+        return CHOICE_HTML.format((CHOICE_TITLE_HTML.format(title) if title else '')
+                                  + ''.join(f'<div>{a}</div>' for a in answers))
+    return (title + ' ' if title else '') + ' / '.join(answers)
+
+
 def sql(s):
     return "'" + str(s).replace("'", "''") + "'"
 
@@ -489,8 +617,8 @@ def main():
 
     rows = []
     for stem in sorted(set(en_files) | set(jp_files)):
-        en_d = parse_script(en_files[stem], EN_MAYA, unknown_maya) if stem in en_files else []
-        jp_d = parse_script(jp_files[stem], JP_MAYA, collections.Counter()) if stem in jp_files else []
+        en_d = parse_script(en_files[stem], EN_MAYA, unknown_maya, 'en') if stem in en_files else []
+        jp_d = parse_script(jp_files[stem], JP_MAYA, collections.Counter(), 'ja') if stem in jp_files else []
         pairs = align(en_d, jp_d)
         unpaired = sum(1 for e, j in pairs if e is None or j is None)
         if unpaired:
@@ -501,6 +629,18 @@ def main():
         for e, j in pairs:
             scene = (j or e)[0]
             cid = (j or e)[1]
+            if cid == CHOICE:
+                # A menu in one language only (title_new, a Japanese-only
+                # title screen) is not one the game shows.
+                en_c, jp_c = e[2] if e else None, j[2] if j else None
+                if e and j and (render_choice(en_c, False) or render_choice(jp_c, False)):
+                    row += 1
+                    stats['choices'] += 1
+                    rows.append((GAME_ID, stem, scene, row, CHOICE_NAMES[0],
+                                 render_choice(en_c, False), render_choice(en_c, True),
+                                 CHOICE_NAMES[1], render_choice(jp_c, False),
+                                 render_choice(jp_c, True), '', ''))
+                continue
             en_lines = e[2] if e else []
             jp_lines = j[2] if j else []
             eng = speaker(cid, e[4] if e else '', en_names)
@@ -581,6 +721,7 @@ def main():
           f'{sum(no_image.values())} rows {no_image.most_common(10)}', file=err)
     print(f'cutscene lines: {stats["maya"]}; unmapped cutscene speakers: {dict(unknown_maya)}',
           file=err)
+    print(f'choices: {stats["choices"]}', file=err)
 
 
 if __name__ == '__main__':

@@ -22,9 +22,14 @@ nothing needs unpacking. Both languages are there:
 Dialogue is opcode 0x8040 (the character the box points at, then three
 lines) and 0x8041 (floating text: inscriptions, voices; three ints, then
 lines), which has no speaker. 0x803f sets the name shown for the boxes that
-follow ('' restores the speakers' own names, ' ' shows none). Choices
-(0x8036) and item and system messages (0x8007) are left out, as in the other
-extractors.
+follow ('' restores the speakers' own names, ' ' shows none). A choice is
+0x8035 (a new menu), 0x8036 (number, "@<id>" answer) per answer, some
+inside if/else blocks, and 0x8037, which shows it; it is one row there,
+spoken by "Choice" (選択肢), every answer listed (CHOICE_HTML). Yes/no
+prompts, 0x8039 and 0x80d6 (an int, the "@<id>" question, ...), are rows
+too, the question as the title: their answers are the game's own (YES_NO),
+not in the script. Item and system messages (0x8007) are left out, as in
+the other extractors.
 
 The speaker is, in order: the name 0x803f set; the face a box opens with,
 `#<character><expression>F`, for the party (characters 1-9 are pc.dbin's)
@@ -61,6 +66,13 @@ LANGS = ('ja', 'en')
 ENC = 'cp932'
 
 OP_TALK, OP_FLOAT, OP_SET_NAME = 0x8040, 0x8041, 0x803f
+OP_MENU, OP_CHOICE, OP_SHOW_MENU = 0x8035, 0x8036, 0x8037
+CHOICE = 0              # the handle of a choice's row
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
+CHOICE_NAMES = ('Choice', '選択肢')
+OP_YES_NO = (0x8039, 0x80d6)
+YES_NO = {'en': ('Yes', 'No'), 'ja': ('はい', 'いいえ')}
 ARG_INT, ARG_FLOAT, ARG_STR, ARG_EXPR = 0x82dd, 0x82de, 0x82df, 0x82e0
 COL_INT, COL_STR = 0x400, 0x405
 
@@ -167,13 +179,24 @@ def refs(args):
 
 def parse_script(path):
     """Boxes of one script as (scene, function, handle or None, [refs],
-    name ref or None, or '' for none shown)."""
+    name ref or None, or '' for none shown). A choice's handle is CHOICE, its
+    refs the answers (None for a yes/no prompt) and its name the title's."""
     data = path.read_bytes()
     out = []
     for scene, (name, off, size) in enumerate(functions(data)):
         override = None
+        answers = None
         for op, args in commands(data, off, size):
-            if op == OP_SET_NAME:
+            if op == OP_MENU:
+                answers = []
+            elif op == OP_CHOICE:
+                answers = (answers or []) + refs(args)
+            elif op == OP_SHOW_MENU and answers:
+                out.append((scene, name, CHOICE, answers, None))
+                answers = None
+            elif op in OP_YES_NO and refs(args):
+                out.append((scene, name, CHOICE, None, refs(args)))
+            elif op == OP_SET_NAME:
                 r = refs(args)
                 override = r[0] if r else None
             elif op == OP_TALK and args and isinstance(args[0], str):
@@ -243,6 +266,17 @@ def join_search(lines, words):
     return out
 
 
+def render_choice(title, answers, html):
+    """A choice's html (CHOICE_HTML) or search text: the title, if any, then
+    the answers."""
+    title = render(title, html) if title else ''
+    answers = [render([a], html) for a in answers]
+    if html:
+        return CHOICE_HTML.format((CHOICE_TITLE_HTML.format(title) if title else '')
+                                  + ''.join(f'<div>{a}</div>' for a in answers))
+    return (title + ' ' if title else '') + ' / '.join(answers)
+
+
 def render(lines, html, words=None):
     if html:
         text = RUBY_MARK_RE.sub(r'<ruby>\1<rt>\2</rt></ruby>', '<br/>'.join(lines))
@@ -286,6 +320,8 @@ def main():
     face_votes = collections.defaultdict(collections.Counter)
     for stem, boxes in scripts.items():
         for _, func, handle, box_refs, _ in boxes:
+            if handle == CHOICE:
+                continue
             f = face(texts['ja'][0], box_refs)
             if f is not None and f not in PARTY_FACES and handle:
                 ref = handle_ref(handle, stem, func)
@@ -328,6 +364,23 @@ def main():
     for stem in stems:
         row = 0
         for scene, func, handle, box_refs, override in scripts[stem]:
+            if handle == CHOICE:
+                used.update(r - r % 100 for r in (box_refs or []) + (override or []))
+                choice = {}
+                for lang in ('en', 'ja'):
+                    script = texts[lang][0]
+                    title = box_lines(script, override) if override else []
+                    answers = (YES_NO[lang] if box_refs is None else
+                               [x for x in (' '.join(box_lines(script, [r])) for r in box_refs) if x])
+                    choice[lang] = (title, answers) if title or box_refs is not None else ([], [])
+                if any(a for _, a in choice.values()):
+                    row += 1
+                    rows.append((GAME_ID, stem, scene, row, CHOICE_NAMES[0],
+                                 render_choice(*choice['en'], False),
+                                 render_choice(*choice['en'], True), CHOICE_NAMES[1],
+                                 render_choice(*choice['ja'], False),
+                                 render_choice(*choice['ja'], True), '', ''))
+                continue
             used.update(r - r % 100 for r in box_refs)
             en_lines = box_lines(texts['en'][0], box_refs)
             jp_lines = box_lines(texts['ja'][0], box_refs)

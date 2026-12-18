@@ -43,8 +43,13 @@ dropped. Rows follow the Trails convention: one row per speech, lines joined
 with <br/> in the HTML columns, pages separated by a blank line, and the
 search columns hold the plain text on one line.
 
-Dialogue choices (MenuAdd) are left out, as in the Trails extractors. Dev
-test scripts (tes*, test*) are skipped.
+A choice is `MenuReset()`, a `MenuAdd(n, "answer")` per answer (some inside
+if blocks) and `MenuOpen(...)`, which shows it: one row there, spoken by
+"Choice" (選択肢), every answer listed (CHOICE_HTML). Menus with no text (the
+timed `MenuAdd(1, "")` that lets a scene be skipped) give none.
+`YesNoMenu(menu, "question", n)` prompts are rows too, the question as the
+title: their answers are the game's own (YES_NO), not in the script. Dev test
+scripts (tes*, test*) are skipped.
 
 Portraits: the game shows none in dialogue, but its character notebook has a
 drawing of each main character. `text/{ja,en}/drchara.csv` gives each entry's
@@ -102,6 +107,10 @@ PLACEHOLDER_RE = re.compile(r'\S{0,12}[0-9０-９]行目\S{0,4}')
 WS_RE = re.compile(r'\s+')
 
 PAGE, BR = object(), object()
+CHOICE_NAMES = ('Choice', '選択肢')
+CHOICE_HTML = '<div class="choices">{}</div>'
+CHOICE_TITLE_HTML = '<div class="choices-title">{}</div>'
+YES_NO = {'ja': ('はい', 'いいえ'), 'en': ('Yes', 'No')}
 
 
 def read_cp932(path):
@@ -321,6 +330,23 @@ def render(lines, enc):
     return html_text, search, voice
 
 
+def render_choice(jp_answers, en_answers, titles):
+    """A menu's (jp, en) titles ('' for none) and answers -> (jp html, jp
+    search, en html, en search); answers with no text in either language are
+    left out."""
+    pairs = [(render([jp], 'cp932')[:2], render([en], 'ascii')[:2])
+             for jp, en in zip(jp_answers, en_answers)]
+    pairs = [(j, e) for j, e in pairs if j[1] or e[1]]
+    out = []
+    for side, enc in ((0, 'cp932'), (1, 'ascii')):
+        answers = [p[side] for p in pairs if p[side][1]]
+        title_html, title = render([titles[side]], enc)[:2] if titles[side] else ('', '')
+        out += [CHOICE_HTML.format((CHOICE_TITLE_HTML.format(title_html) if title else '')
+                                   + ''.join(f'<div>{h}</div>' for h, _ in answers)) if answers else '',
+                (title + ' ' if title and answers else '') + ' / '.join(t for _, t in answers)]
+    return tuple(out)
+
+
 # --- scripts ---------------------------------------------------------------
 
 TEXT_CALLS = {'TalkMes', 'TalkPopup', 'Message', 'Message2'}
@@ -354,7 +380,8 @@ def split_args(toks, start):
 
 
 def parse_file(stem, toks, tl, ctx):
-    """Yield (scene, jpn_chr, eng_chr, jp_lines, en_lines) per speech."""
+    """Yield (scene, jpn_chr, eng_chr, jp_lines, en_lines, is a choice) per
+    speech or choice."""
     map_names = ctx['map_names'].get(stem, {})
     map_en = ctx['map_en'].get(stem, {})
     scene, func = -1, None
@@ -426,6 +453,7 @@ def parse_file(stem, toks, tl, ctx):
 
     i = 0
     n = len(toks)
+    menu = []                # string token indices of the answers so far
     while i < n:
         t = toks[i]
         if t == 'function' and i + 1 < n and toks[i + 1].startswith('"'):
@@ -433,7 +461,27 @@ def parse_file(stem, toks, tl, ctx):
             func = unquote(toks[i + 1])
             set_name = None
             chr_override = {}
+            menu = []
             i += 2
+            continue
+        if i + 1 < n and toks[i + 1] == '(' and t in ('MenuReset', 'MenuAdd', 'MenuOpen', 'YesNoMenu'):
+            args, j = split_args(toks, i + 1)
+            if t == 'YesNoMenu':
+                s = string_args(args)
+                if s:
+                    jp = unquote(toks[s[0]])
+                    yield (scene, CHOICE_NAMES[1], CHOICE_NAMES[0], list(YES_NO['ja']),
+                           list(YES_NO['en']), (jp, tl.en(s[0], jp)))
+            elif t == 'MenuReset':
+                menu = []
+            elif t == 'MenuAdd':
+                menu += string_args(args)
+            elif menu:
+                yield (scene, CHOICE_NAMES[1], CHOICE_NAMES[0],
+                       [unquote(toks[k]) for k in menu],
+                       [tl.en(k, unquote(toks[k])) for k in menu], ('', ''))
+                menu = []
+            i = j
             continue
         if i + 1 < n and toks[i + 1] == '(' and t in (
                 'SetName', 'SetChrName', *TEXT_CALLS):
@@ -476,7 +524,7 @@ def parse_file(stem, toks, tl, ctx):
                                              int(m.group(1)) if m else None)
                 else:
                     jp_chr, en_chr = '', ''
-                yield scene, jp_chr, en_chr, jp_lines, en_lines
+                yield scene, jp_chr, en_chr, jp_lines, en_lines, False
             i = j
             continue
         i += 1
@@ -543,9 +591,12 @@ def main():
         toks = tokens(read_cp932(script_dir / f'{stem}.scp'))
         tl = Translator(toks, read_pairs(script_dir / 'en' / f'{stem}.scp'), global_tl)
         row = 0
-        for scene, jp_chr, en_chr, jp_lines, en_lines in parse_file(stem, toks, tl, ctx):
-            jp_html, jp_search, _voice = render(jp_lines, 'cp932')
-            en_html, en_search, _ = render(en_lines, 'ascii')
+        for scene, jp_chr, en_chr, jp_lines, en_lines, choice in parse_file(stem, toks, tl, ctx):
+            if choice:
+                jp_html, jp_search, en_html, en_search = render_choice(jp_lines, en_lines, choice)
+            else:
+                jp_html, jp_search, _voice = render(jp_lines, 'cp932')
+                en_html, en_search, _ = render(en_lines, 'ascii')
             if not jp_search and not en_search:
                 continue
             no_en += not en_search
