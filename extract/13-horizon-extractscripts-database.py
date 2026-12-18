@@ -27,6 +27,7 @@ developers' maps (a0000-a4xxx, debug, personaltemplate) and test functions
 """
 
 import ast
+import bisect
 import json
 import os
 import re
@@ -295,6 +296,509 @@ def _parse_call_args(call_text):
     return tree.body.args
 
 
+# --- Choice branches -------------------------------------------------------
+# Dialogue that follows one answer of a menu gets branch_key
+# ('<row of the Choice row>:<answer indexes>') and the answer labels. The
+# .ing decompile is structured (if / else if / else, switch / case with
+# fallthrough, while), so each function is parsed into blocks and walked
+# once, tracking which variables hold a menu's result:
+#   - `var X = menu_wait(id)`, `set_global_work(n, X)`, and selector
+#     functions that store the pick in global_work(n) or `return varN`;
+#   - `set_global_work(n, k)` inside the branch of exactly answer k;
+#   - branches testing it (==, !=, ||, and `r == k && ...`, which limits r
+#     to k without saying anything about the else); `else` gets the answers
+#     no earlier branch took;
+#   - after an if with an early exit (a branch ending in return/break/
+#     continue), the code that follows gets the answers that can still
+#     arrive;
+#   - assigning one of the menu's own answer values (cancel handling) keeps
+#     the variable, as does assigning one on the cancel path
+#     (`if menu_is_canceled(n)`); any other assignment drops it;
+#   - where paths meet, a variable holding different menus (or an unknown
+#     value) on different paths is dropped; a path that never set it, or set
+#     it to a non-answer like -1, doesn't count.
+# A row is tagged with the innermost menu whose branch it is in. Calls are
+# not followed into, apart from reading a selector's result. Anything this
+# can't read leaves rows untagged. Answer values map to display positions
+# through the answer text, since values need not be in display order.
+BR_IF_RE = re.compile(r'^if (.*) \{$')
+BR_ELSEIF_RE = re.compile(r'^\} else if (.*) \{$')
+BR_WHILE_RE = re.compile(r'^while (.*) \{$')
+BR_SWITCH_RE = re.compile(r'^switch (.*) \{$')
+BR_CASE_RE = re.compile(r'^case (-?\w+):$')
+BR_FN_RE = re.compile(r'^fn (\w+)\s*\(')
+BR_MENU_RE = re.compile(r'\bmenu_(create|additem|open)\s*\(')
+BR_WAIT_RE = re.compile(r'^(?:var )?(\w+) = menu_wait\((\d+)\);$')
+BR_SETGW_RE = re.compile(r'^set_global_work\((\d+), (.*)\);$')
+BR_CALL_RE = re.compile(r'^(?:(?:var )?(\w+) = )?(\w+)\((.*)\);$')
+BR_RET_RE = re.compile(r'^return (\w+);$')
+BR_ASSIGN_RE = re.compile(r'^(?:var )?(\w+) = ')
+BR_EQ_RE = re.compile(r'^(\w+(?:\(\d+\))?) (==|!=) (-?\d+)$')
+BR_EXITS = ('return;', 'break;', 'continue;')
+
+
+class BranchMenu:
+    """One menu: answers by value (raw additem text)."""
+    def __init__(self, mid):
+        self.mid = mid
+        self.answers = {}
+
+
+class BranchRow(tuple):
+    """A parse_script tuple carrying its branch context (ctx: tuple of
+    (BranchMenu, frozenset of values), outermost first) and, for a menu row,
+    its BranchMenu."""
+    ctx = ()
+    menu = None
+
+
+def branch_row(t, ctx=(), menu=None):
+    r = BranchRow(t)
+    r.ctx = tuple(ctx)
+    r.menu = menu
+    return r
+
+
+class _BranchBlocks:
+    def __init__(self, lines):
+        self.L = lines
+        self.i = 0
+
+    def block(self, stop_case=False):
+        items = []
+        L = self.L
+        while self.i < len(L):
+            a, b, t = L[self.i]
+            if not t:
+                self.i += 1
+                continue
+            if t.startswith('}'):
+                return items
+            if stop_case and (BR_CASE_RE.match(t) or t == 'default:'):
+                return items
+            m = BR_IF_RE.match(t)
+            if m:
+                branches = []
+                cond = m.group(1)
+                self.i += 1
+                while True:
+                    body = self.block()
+                    end = L[self.i][2]
+                    branches.append((cond, body))
+                    e = BR_ELSEIF_RE.match(end)
+                    if e:
+                        cond = e.group(1)
+                        self.i += 1
+                        continue
+                    if end == '} else {':
+                        self.i += 1
+                        branches.append((None, self.block()))
+                    self.i += 1
+                    break
+                items.append(('if', a, branches))
+                continue
+            m = BR_WHILE_RE.match(t)
+            if m:
+                self.i += 1
+                body = self.block()
+                self.i += 1
+                items.append(('while', a, m.group(1), body))
+                continue
+            m = BR_SWITCH_RE.match(t)
+            if m:
+                self.i += 1
+                cases = []
+                while not L[self.i][2].startswith('}'):
+                    lt = L[self.i][2]
+                    if not lt:
+                        self.i += 1
+                        continue
+                    c = BR_CASE_RE.match(lt)
+                    if c:
+                        vals = [c.group(1)]
+                    elif lt == 'default:':
+                        vals = ['default']
+                    else:
+                        raise ValueError('unexpected line in switch: %r' % lt)
+                    self.i += 1
+                    cases.append((vals, self.block(stop_case=True)))
+                self.i += 1
+                items.append(('switch', a, m.group(1), cases))
+                continue
+            items.append(('stmt', a, b, t))
+            self.i += 1
+        return items
+
+
+def _branch_functions(src):
+    lines = []
+    p = 0
+    for ln in src.split('\n'):
+        lines.append((p, p + len(ln), ln.strip()))
+        p += len(ln) + 1
+    fns = []
+    i = 0
+    while i < len(lines):
+        m = BR_FN_RE.match(lines[i][2])
+        if m and src.startswith('fn ', lines[i][0]):
+            bp = _BranchBlocks(lines)
+            bp.i = i + 1
+            fns.append((m.group(1), bp.block()))
+            i = bp.i + 1
+        else:
+            i += 1
+    return fns
+
+
+class _BranchWalker:
+    def __init__(self, fns):
+        self.fns = fns
+        self.selectors = {}
+        self.cancel_menu = None  # the menu whose cancel branch is being walked
+        self.bypos = {}     # menu_create line -> BranchMenu
+        self.line_ctx = []  # (start, end, ctx) per statement line, in order
+        self.open_at = {}   # menu_open line -> BranchMenu
+
+    def run(self):
+        for record in (False, True):
+            for name, body in self.fns:
+                env = {}
+                self.cur = {}
+                self.walk(body, env, [], record)
+                if not record:
+                    sel = {k: v for k, v in env.items()
+                           if v is not None and (k.startswith('global_work(') or k == 'return')}
+                    if sel:
+                        self.selectors[name] = sel
+        self.line_ctx.sort(key=lambda x: x[0])
+
+    @staticmethod
+    def _keeps(env, name, rhs):
+        menu = env.get(name)
+        rhs = rhs.strip()
+        return menu is not None and re.fullmatch(r'-?\d+', rhs) is not None and int(rhs) in menu.answers
+
+    def _assign(self, env, name, rhs):
+        if self._keeps(env, name, rhs):
+            return
+        rhs = rhs.strip()
+        m = self.cancel_menu
+        if m is not None and re.fullmatch(r'-?\d+', rhs) and int(rhs) in m.answers:
+            # `if menu_is_canceled(1) { set_global_work(0, 4); }`: cancel
+            # counts as that answer.
+            env[name] = m
+        else:
+            self._drop(env, name, rhs)
+
+    @staticmethod
+    def _drop(env, name, rhs):
+        # A value that can't be an answer (-1, or not one of the bound
+        # menu's) only rules this path out of later tests: forget the
+        # binding. Anything else is unknown, and stays unknown where paths
+        # meet (None).
+        rhs = rhs.strip()
+        menu = env.get(name)
+        if re.fullmatch(r'-?\d+', rhs) and (int(rhs) < 0 or (menu is not None and int(rhs) not in menu.answers)):
+            env.pop(name, None)
+        else:
+            env[name] = None
+
+    def stmt(self, t, a, b, env, ctx, record):
+        for m in BR_MENU_RE.finditer(t):
+            end = _find_balanced(t, m.end() - 1)
+            args = _parse_call_args(t[m.start():end]) if end != -1 else None
+            mid = _const_value(args[0]) if args else None
+            if not isinstance(mid, int):
+                continue
+            kind = m.group(1)
+            if kind == 'create':
+                menu = self.bypos.get(a)
+                if menu is None:
+                    prev = self.cur.get(mid)
+                    # One menu built in each branch of an if/else.
+                    menu = prev if prev is not None and not getattr(prev, '_opened', False) else BranchMenu(mid)
+                    self.bypos[a] = menu
+                self.cur[mid] = menu
+            elif kind == 'additem' and mid in self.cur and len(args) >= 3:
+                text = _const_value(args[1])
+                value = _const_value(args[2])
+                if isinstance(text, str) and isinstance(value, int):
+                    self.cur[mid].answers.setdefault(value, text)
+            elif kind == 'open' and mid in self.cur:
+                self.cur[mid]._opened = True
+                self.open_at[a] = self.cur[mid]
+        w = BR_WAIT_RE.match(t)
+        asg = BR_ASSIGN_RE.match(t)
+        if asg and not w:
+            self._assign(env, asg.group(1), t[asg.end():].rstrip(';'))
+        if w:
+            menu = self.cur.get(int(w.group(2)))
+            if menu is not None:
+                env[w.group(1)] = menu
+            else:
+                env[w.group(1)] = None
+        g = BR_SETGW_RE.match(t)
+        if g:
+            key = 'global_work(%s)' % g.group(1)
+            k = g.group(2).strip()
+            if env.get(k) is not None:
+                env[key] = env[k]
+            elif ctx and re.fullmatch(r'-?\d+', k) and ctx[-1][1] == frozenset([int(k)]):
+                # `case 1: set_global_work(0, 1);` -- the answer, by value.
+                env[key] = ctx[-1][0]
+            else:
+                self._assign(env, key, k)
+        c = BR_CALL_RE.match(t)
+        if c and c.group(2) in self.selectors:
+            for k, menu in self.selectors[c.group(2)].items():
+                if k == 'return':
+                    if c.group(1):
+                        env[c.group(1)] = menu
+                else:
+                    env[k] = menu
+        r = BR_RET_RE.match(t)
+        if r and env.get(r.group(1)) is not None:
+            env['return'] = env[r.group(1)]
+        if record:
+            self.line_ctx.append((a, b, tuple(ctx)))
+
+    @staticmethod
+    def cond_values(cond, env):
+        """-> (menu, values that can make cond true, exact) or None.
+
+        exact: cond is true for exactly those values, so the code that
+        follows it in an else gets the rest. A test of the result `&&`-ed
+        with something else only limits the values (r == 1 && flag(5));
+        `||` of such terms gives their union. Grouping parentheses aren't
+        read."""
+        if re.search(r'(^|[^\w\s])\s*\(|!\s*\(', cond):
+            return None
+        menu = None
+        vals = set()
+        exact = True
+        disjuncts = [d.strip() for d in cond.split('||')]
+        for d in disjuncts:
+            terms = [t.strip() for t in d.split('&&')]
+            here = None
+            for t in terms:
+                e = BR_EQ_RE.match(t)
+                m = env.get(e.group(1)) if e else None
+                if m is None:
+                    exact = False
+                    continue
+                if menu is not None and m is not menu:
+                    return None
+                menu = m
+                allv = set(m.answers)
+                k = int(e.group(3))
+                tv = {k} & allv if e.group(2) == '==' else allv - {k}
+                here = tv if here is None else here & tv
+            if here is None:
+                return None
+            vals |= here
+        if len(disjuncts) > 1 and any('!=' in d for d in disjuncts):
+            exact = False
+        return menu, vals, exact
+
+    @staticmethod
+    def _within(ctx, menu, vals):
+        # A test inside another branch of the same menu: only the values
+        # that got this far.
+        vals = frozenset(vals)
+        for m, v in reversed(ctx):
+            if m is menu:
+                return vals & v
+        return vals
+
+    @staticmethod
+    def exits(body):
+        last = body[-1] if body else None
+        return bool(last and last[0] == 'stmt' and (last[3] in BR_EXITS or last[3].startswith('return ')))
+
+    def walk(self, items, env, ctx, record):
+        ctx = list(ctx)
+        for it in items:
+            if it[0] == 'stmt':
+                self.stmt(it[3], it[1], it[2], env, ctx, record)
+            elif it[0] == 'while':
+                self.walk(it[3], env, ctx, record)
+            elif it[0] == 'if':
+                excluded = {}   # menu -> values exactly taken by earlier branches
+                snap = dict(env)
+                outs = []       # (env, exits, {menu: values that reach the branch})
+                # The cancel path: `if menu_is_canceled(n)`, or the else of
+                # `if !menu_is_canceled(n)`.
+                cancel_at, cancel_menu = None, None
+                c = re.fullmatch(r'(!?)menu_is_canceled\((\d+)\)', it[2][0][0] or '')
+                if c:
+                    cancel_menu = self.cur.get(int(c.group(2)))
+                    if not c.group(1):
+                        cancel_at = 0
+                    elif len(it[2]) == 2 and it[2][1][0] is None:
+                        cancel_at = 1
+                for bi, (cond, body) in enumerate(it[2]):
+                    env.clear()
+                    env.update(snap)
+                    saved = self.cancel_menu
+                    if bi == cancel_at:
+                        self.cancel_menu = cancel_menu
+                    r = self.cond_values(cond, snap) if cond else None
+                    nctx = list(ctx)
+                    if r:
+                        menu, tv, exact = r
+                        nctx.append((menu, self._within(ctx, menu, tv - excluded.get(menu, set()))))
+                        if exact:
+                            excluded[menu] = excluded.get(menu, set()) | tv
+                    elif cond is None:
+                        for menu, ex in excluded.items():
+                            nctx.append((menu, self._within(ctx, menu, set(menu.answers) - ex)))
+                    self.walk(body, env, nctx, record)
+                    self.cancel_menu = saved
+                    outs.append((dict(env), self.exits(body), dict(nctx[len(ctx):])))
+                if it[2][-1][0] is not None:
+                    # No else: the values no branch took fall through.
+                    outs.append((snap, False, {m: self._within(ctx, m, set(m.answers) - ex) for m, ex in excluded.items()}))
+                paths = [o for o in outs if not o[1]]
+                env.clear()
+                for k in set().union(*(o[0] for o in paths)) if paths else ():
+                    vals = [o[0][k] for o in paths if k in o[0]]
+                    env[k] = vals[0] if all(v is vals[0] for v in vals) else None
+                # After the if: the values that can arrive through a branch
+                # that doesn't exit (early returns narrow what follows).
+                if paths and len(paths) < len(outs):
+                    for menu in {m for o in outs for m in o[2]}:
+                        if all(menu in o[2] for o in paths):
+                            left = frozenset().union(*(o[2][menu] for o in paths))
+                            ctx.append((menu, self._within(ctx, menu, left)))
+            elif it[0] == 'switch':
+                menu = env.get(it[2].strip())
+                if menu is None:
+                    for _vals, body in it[3]:
+                        self.walk(body, env, ctx, record)
+                    continue
+                explicit = set()
+                for vals, _body in it[3]:
+                    for v in vals:
+                        if v != 'default' and re.fullmatch(r'-?\d+', v):
+                            explicit.add(int(v))
+                carry = set()
+                for vals, body in it[3]:
+                    here = set()
+                    for v in vals:
+                        if v == 'default':
+                            here |= set(menu.answers) - explicit
+                        elif re.fullmatch(r'-?\d+', v):
+                            here.add(int(v))
+                    reach = (here | carry) & set(menu.answers)
+                    self.walk(body, env, ctx + [(menu, self._within(ctx, menu, reach))], record)
+                    last = body[-1] if body else None
+                    ends = last and last[0] == 'stmt' and last[3] in BR_EXITS
+                    carry = set() if ends else reach
+
+
+class BranchInfo:
+    """Branch context by source position, for one file's (label-stripped)
+    source. Empty when the file can't be read."""
+    def __init__(self, src):
+        self.starts = []
+        self.lines = []
+        self.open_at = {}
+        try:
+            w = _BranchWalker(_branch_functions(src))
+            w.run()
+        except (ValueError, IndexError, RecursionError):
+            self.failed = True
+            return
+        self.failed = False
+        self.lines = w.line_ctx
+        self.starts = [x[0] for x in w.line_ctx]
+        self.open_at = w.open_at
+
+    def _line(self, pos):
+        k = bisect.bisect_right(self.starts, pos) - 1
+        if k >= 0 and self.lines[k][0] <= pos <= self.lines[k][1]:
+            return self.lines[k]
+        return None
+
+    def ctx(self, pos):
+        x = self._line(pos)
+        return x[2] if x else ()
+
+    def menu(self, pos):
+        x = self._line(pos)
+        return self.open_at.get(x[0]) if x else None
+
+
+def branch_tags(file_rows, answer_key, display, same_scene=True):
+    """Fill branch_key / labels for one file.
+
+    file_rows: (row list, en tuple, jp tuple) per output row, in order.
+    answer_key(text): an additem text as parse_script stores it.
+    display(answers): [(index into answers, html)] for the answers a Choice
+    row shows, in order.
+    Sets row[12:15]; returns (tagged rows, EN/JP disagreements)."""
+    menus = ({}, {})       # per language: id(BranchMenu) -> (rownum, value -> display index)
+    labels = {}            # rownum -> ([EN html...], [JP html...])
+    scenes = {}            # Choice rownum -> its scene
+    for row, en_t, jp_t in file_rows:
+        rn = int(row[3])
+        scenes[rn] = row[2]
+        for side, t in enumerate((en_t, jp_t)):
+            if t is None or getattr(t, 'menu', None) is None:
+                continue
+            shown = display(t[2])
+            pos = {}
+            for di, (ai, _html) in enumerate(shown):
+                pos.setdefault(t[2][ai], di)
+            vmap = {}
+            for v, text in t.menu.answers.items():
+                key = answer_key(text)
+                if key in pos:
+                    vmap[v] = pos[key]
+            menus[side][id(t.menu)] = (rn, vmap, len(shown))
+            labels.setdefault(rn, ([], []))[side][:] = [h for _ai, h in shown]
+
+    def side_tag(t, side):
+        for menu, vals in reversed(getattr(t, 'ctx', ())):
+            hit = menus[side].get(id(menu))
+            if hit is None:
+                continue
+            rn, vmap, n = hit
+            inside = {vmap[v] for v in vals if v in vmap}
+            outside = {d for v, d in vmap.items() if v not in vals}
+            if not inside or inside & outside or len(inside) == n:
+                return None
+            return rn, tuple(sorted(inside))
+        return None
+
+    tagged = disagree = 0
+    for row, en_t, jp_t in file_rows:
+        if (en_t is not None and getattr(en_t, 'menu', None) is not None) or \
+           (jp_t is not None and getattr(jp_t, 'menu', None) is not None):
+            continue
+        te = side_tag(en_t, 0) if en_t is not None else None
+        tj = side_tag(jp_t, 1) if jp_t is not None else None
+        if en_t is not None and jp_t is not None and te != tj:
+            disagree += 1
+            continue
+        tag = te or tj
+        if not tag:
+            continue
+        rn, idx = tag
+        if same_scene and row[2] != scenes.get(rn):
+            # A menu shown from more than one place (a selector called
+            # twice) has its Choice row at the first call only; branches at
+            # the other calls would point at a menu that isn't there.
+            continue
+        en_l, jp_l = labels.get(rn, ([], []))
+        row[12] = '%d:%s' % (rn, ','.join(str(i) for i in idx))
+        row[13] = ' / '.join(en_l[i] for i in idx) if en_l and max(idx) < len(en_l) else None
+        row[14] = ' / '.join(jp_l[i] for i in idx) if jp_l and max(idx) < len(jp_l) else None
+        tagged += 1
+    return tagged, disagree
+# ---------------------------------------------------------------------------
+
+
 def parse_script(path):
     """Parse one .ing file and return a list of dialogue tuples:
       (scene_idx, chr_id, lines, voice_id, override)
@@ -306,6 +810,7 @@ def parse_script(path):
     with open(path, 'r', encoding='utf-8') as f:
         src = f.read()
     src = LABEL_RE.sub('', src)
+    br = BranchInfo(src)
 
     # Collect events (scene boundaries + dialogue calls + name-overrides)
     # in source order, keyed by their character offset.
@@ -333,15 +838,34 @@ def parse_script(path):
         end = _find_balanced(src, m.end() - 1)
         if end != -1:
             events.append((m.start(), 'menu_' + m.group(1), src[m.start():end]))
+    # Selector functions: open a menu, hand the pick to the caller (no
+    # dialogue of their own, or the pick stored with set_global_work /
+    # returned), and are called from another function in this file. Their
+    # rows move, in order, to the first such call.
+    fns = [(m.start(), m.group(1)) for m in FN_HEADER_RE.finditer(src)]
+    selectors = {}
+    for i, (start, name) in enumerate(fns):
+        end = fns[i + 1][0] if i + 1 < len(fns) else len(src)
+        body = src[start:end]
+        if 'menu_open' not in body or (DIALOGUE_CALL_RE.search(body)
+                                       and not SELECTOR_RESULT_RE.search(body)):
+            continue
+        for m in re.finditer(r'\b%s\s*\(' % re.escape(name), src):
+            if not start <= m.start() < end:
+                selectors[name] = m.start()
+                events.append((m.start(), 'call', name))
+                break
+
     events.sort(key=lambda e: e[0])
 
     dialogues = []
+    moved = {}          # selector name -> its rows (scene filled in at the call)
     scene_idx = -1
     latched = {}
     fn_name = ''
     menus = {}
 
-    for _pos, kind, payload in events:
+    for pos, kind, payload in events:
         if kind == 'fn':
             scene_idx += 1
             latched = {}
@@ -349,6 +873,10 @@ def parse_script(path):
             menus = {}
             continue
         if scene_idx < 0:
+            continue
+        if kind == 'call':
+            (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(
+                ('CALL', payload, scene_idx, br.ctx(pos)))
             continue
         args = _parse_call_args(payload)
         if args is None:
@@ -369,7 +897,8 @@ def parse_script(path):
                     if text and text not in menus[key]:
                         menus[key].append(text)
             elif menus.get(key):
-                dialogues.append((scene_idx, MENU_CHR, menus.pop(key), None, ''))
+                (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(
+                    branch_row((scene_idx, MENU_CHR, menus.pop(key), None, ''), br.ctx(pos), br.menu(pos)))
             continue
 
         if kind == 'set_name':
@@ -390,9 +919,26 @@ def parse_script(path):
             if decoded:
                 chr_id, lines, voice_id = decoded
                 override = latched.get(chr_id, '')
-                dialogues.append((scene_idx, chr_id, lines, voice_id, override))
+                (moved.setdefault(fn_name, []) if fn_name in selectors else dialogues).append(
+                    branch_row((scene_idx, chr_id, lines, voice_id, override), br.ctx(pos)))
 
-    return dialogues
+    def expand(name, scene, seen, ctx):
+        # A selector's rows, in its caller's scene and inside the call's
+        # branch context; a selector it calls itself is expanded in place.
+        for d in moved.get(name, []):
+            if d[0] == 'CALL':
+                if d[1] not in seen:
+                    yield from expand(d[1], scene, seen | {d[1]}, ctx + d[3])
+            else:
+                yield branch_row((scene,) + d[1:], ctx + d.ctx, d.menu)
+
+    out = []
+    for d in dialogues:
+        if d[0] == 'CALL':
+            out.extend(expand(d[1], d[2], frozenset([d[1]]), d[3]))
+        else:
+            out.append(d)
+    return out
 
 
 def _decode_dialogue(args):
@@ -605,6 +1151,7 @@ def clean_text(lines, joiner):
 MENU_CHR = 'MENU'
 CHOICE_NAMES = ('Choice', '選択肢')
 MENU_CALL_RE = re.compile(r'\bmenu_(create|additem|open)\s*\(')
+SELECTOR_RESULT_RE = re.compile(r'set_global_work\(\s*\d+\s*,\s*var\d+\s*\)|\breturn var\d+;')
 DEBUG_MENU_FILE_RE = re.compile(r'^(a\d|debug|personaltemplate)')
 # Scene-jump NPCs, pose and motion viewers, cut pickers and test functions.
 DEBUG_MENU_FN_RE = re.compile(r'^(TK_Dummykun|TKFront$|DadaPlayMotion$|SelectScene$)|[Tt][Ee][Ss][Tt]')
@@ -626,6 +1173,11 @@ def choice_row(stem, scene, rownum, en_answers, jp_answers):
             CHOICE_NAMES[0] if en_answers else '', side(en_answers, False), side(en_answers, True),
             CHOICE_NAMES[1] if jp_answers else '', side(jp_answers, False), side(jp_answers, True),
             '', '']
+
+
+def branch_display(answers):
+    # The answers choice_row shows, with their html.
+    return [(i, clean_text([a], '<br/>')) for i, a in enumerate(answers) if clean_text([a], ' ')]
 
 
 def sql_escape(s):
@@ -869,6 +1421,7 @@ def main():
         return pf, tier
 
     rows = []
+    branch_stats = {'rows tagged': 0, 'EN/JP disagreements': 0}
     stems = sorted(set(en_files) | set(jp_files))
     for stem in stems:
         en_d = parse_script(en_files[stem]) if stem in en_files else []
@@ -881,6 +1434,7 @@ def main():
             print(f'WARN {stem}: {unpaired} unpaired rows '
                   f'(EN={len(en_d)} JP={len(jp_d)})', file=sys.stderr)
         rownum = 1
+        first = len(rows)
         for en_t, jp_t in pairs:
             en_scene, en_chr, en_lines, en_voice, en_override = (
                 en_t if en_t else (0, None, [], None, '')
@@ -894,7 +1448,8 @@ def main():
 
             if (en_t or jp_t)[1] == MENU_CHR:
                 rows.append(choice_row(stem, scene, rownum,
-                                       en_lines if en_t else [], jp_lines if jp_t else []))
+                                       en_lines if en_t else [], jp_lines if jp_t else [])
+                            + [None, None, None])
                 rownum += 1
                 continue
 
@@ -921,9 +1476,14 @@ def main():
                 jpn_chr,
                 clean_text(jp_lines, ' '),
                 jp_html,
-                '', pc_icon,
+                '', pc_icon, None, None, None,
             ])
             rownum += 1
+        assert len(rows) - first == len(pairs)
+        t, dis = branch_tags([(r, e, j) for r, (e, j) in zip(rows[first:], pairs)],
+                             menu_answer, branch_display)
+        branch_stats['rows tagged'] += t
+        branch_stats['EN/JP disagreements'] += dis
 
     # Active voice: one exchange per scene, after the scripts. A single
     # speaker is named by chr_id, or -- for the anonymous ids and ids t_name
@@ -958,7 +1518,7 @@ def main():
                 jpn_chr,
                 clean_text(jp_lines, ' '),
                 jp_html,
-                '', pc_icon,
+                '', pc_icon, None, None, None,
             ])
             rownum += 1
     print(f'active voice  rows={rownum - 1}')
@@ -968,9 +1528,12 @@ def main():
         for row in rows:
             f.write(
                 'insert into script (game_id, fname, scene, row, eng_chr_name, eng_search_text, '
-                'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html) values\n'
+                'eng_html_text, jpn_chr_name, jpn_search_text, jpn_html_text, op_name, pc_icon_html, '
+                'branch_key, eng_branch_text, jpn_branch_text) values\n'
             )
-            f.write("('%s');\n" % "','".join(sql_escape(c) for c in row))
+            f.write('(%s);\n' % ','.join('null' if c is None else "'%s'" % sql_escape(c) for c in row))
+
+    print('branches: ' + ', '.join(f'{k} {v}' for k, v in branch_stats.items()))
 
     print(f'TOTAL = {len(rows)}')
 
