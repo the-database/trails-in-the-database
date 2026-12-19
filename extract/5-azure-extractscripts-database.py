@@ -1040,7 +1040,9 @@ def _flag_test(node):
     return flag, len(names) == 2
 
 
-FLAG_STATE_LIMIT = 20000    # most states flag_values() follows for one menu
+FLAG_STATE_LIMIT = 20000    # most states flag_walk() follows for one menu
+WALK_STATE_LIMIT = 200000   # most states a walk(flags=...) follows
+MENU_STATE_LIMIT = 16       # most flag states a menu is followed from
 
 
 def _int_args(call):
@@ -1181,30 +1183,57 @@ class _BranchGame:
         t = self.target(stem, a[0], a[1]) if len(a) >= 2 else None
         return t if t and self.refs.get(t) == 1 and t not in self.entered else None
 
-    def walk(self, stem, start, after, value, reg_pending=True, block=None):
+    def walk(self, stem, start, after, value, reg_pending=True, block=None, flags=None, tracked=()):
         """(file, statement) of the talk ops reached from statement
         `after` (exclusive). With block=None this follows a menu whose
         building starts at `start` and whose answer is `value`; with block (a
         statement index), it walks from a function's entry with nothing known,
-        never passing that statement but passing other menus."""
+        never passing that statement but passing other menus.
+
+        With flags (a dict, possibly empty) the walk also follows scenario
+        flags, as flag_walk() does: they start as given, Set/Clear ops change
+        them, tests of a known flag go one way, and a Call or Event forgets
+        them. A menu walk then also follows jumps back above the menu (a
+        question loop's exit is reached that way: m9082's last question sets
+        the flag that ends the loop) and stops only on coming back to the
+        menu itself. Only the flags in `tracked` (those the menu's function
+        sets or clears) are followed: tracking every flag a long event tests
+        doubles the paths at each test. None if the walk passes
+        WALK_STATE_LIMIT states."""
         talks, seen = set(), set()
-        stack = [(stem, after + 1, value if block is None else None, (), False)]
+        fk0 = tuple(sorted(flags.items())) if flags is not None else None
+        stack = [(stem, after + 1, value if block is None else None, (), False, fk0)]
         while stack:
-            f, i, pend, regs, callee = state = stack.pop()
+            f, i, pend, regs, callee, fk = state = stack.pop()
             fl = self.flows[f]
             if i >= len(fl.ops) or state in seen or i in fl.boundary:
                 continue
             seen.add(state)
+            if fk is not None and len(seen) > WALK_STATE_LIMIT:
+                return None
             op, c = fl.ops[i]
             if block is None and i in fl.menu_starts and not (f == stem and i == start):
                 continue
+            if block is None and fk is not None and f == stem and not callee and start <= i <= after:
+                continue    # back at the menu
             if block is not None and f == stem and i == block:
                 continue
             if i in fl.talk_dlg:
                 talks.add((f, i))
             t = self.call_target(f, op, c)
             if t:
-                stack.append((t[0], self.flows[t[0]].entry[t[1]] + 1, None, (), True))
+                stack.append((t[0], self.flows[t[0]].entry[t[1]] + 1, None, (), True, () if fk is not None else None))
+            fd = dict(fk) if fk is not None else None
+            if fd is not None:
+                if op in ('SetScenarioFlags', 'ClearScenarioFlags'):
+                    a = tuple(_int_args(c))
+                    if len(a) == 2 and all(isinstance(x, int) for x in a):
+                        if a in tracked:
+                            fd[a] = op == 'SetScenarioFlags'
+                    else:
+                        fd = {}
+                elif op in ('Call', 'Event'):
+                    fd = {}
             rd = dict(regs)
             if op == 'MenuEnd' and pend is not None:
                 r = _const_value(c.args[0]) if c.args else None
@@ -1222,10 +1251,27 @@ class _BranchGame:
                     rd = {}
             elif op not in KEEPS_RESULT:
                 rd = {}
+            test = _flag_test(c.args[0]) if fd is not None and op == 'Jc' and c.args else None
+            if test is not None and test[0] not in tracked:
+                test = None
+            if test is not None:
+                flag, want = test
+                tl = fl.labels.get(_const_value(c.args[1]))
+                outs = []
+                if fd.get(flag) in (None, want) and i + 1 < len(fl.ops):
+                    outs.append((i + 1, want))
+                if fd.get(flag) in (None, not want) and tl is not None:
+                    outs.append((tl, not want))
+                for j, fv in outs:
+                    nd = dict(fd)
+                    nd[flag] = fv
+                    stack.append((f, j, pend, tuple(sorted(rd.items())), callee, tuple(sorted(nd.items()))))
+                continue
+            nfk = tuple(sorted(fd.items())) if fd is not None else None
             for j in fl.succ(i, dict(regs)):
-                if block is None and f == stem and not callee and j <= start:
+                if block is None and fd is None and f == stem and not callee and j <= start:
                     continue    # back to or above the menu
-                stack.append((f, j, pend, tuple(sorted(rd.items())), callee))
+                stack.append((f, j, pend, tuple(sorted(rd.items())), callee, nfk))
         return talks
 
     def leaves_menus(self, stem, call):
@@ -1279,7 +1325,30 @@ class _BranchGame:
 
 
     def flag_values(self, stem, fn_entry, start, show):
-        """{value: set of item texts} of a MenuCmd menu, like built_values()
+        return self.flag_walk(stem, fn_entry, start, show)[0]
+
+    def set_flags(self, stem, fn_entry):
+        """The scenario flags a function sets or clears itself: the only
+        ones flag_walk() and walk(flags=...) follow."""
+        fl = self.flows[stem]
+        out = set()
+        i = fn_entry + 1
+        while i < len(fl.ops) and i not in fl.boundary:
+            op, c = fl.ops[i]
+            if op in ('SetScenarioFlags', 'ClearScenarioFlags'):
+                a = tuple(_int_args(c))
+                if len(a) == 2 and all(isinstance(x, int) for x in a):
+                    out.add(a)
+            i += 1
+        return frozenset(out)
+
+    def flag_walk(self, stem, fn_entry, start, show, n_fixed=None):
+        """(flag_values' result, the distinct flag states the menu shows
+        with) -- both None if it can't be followed. n_fixed: the
+        answer count of a menu that isn't built with MenuCmd (its values
+        aren't collected).
+
+        {value: set of item texts} of a MenuCmd menu, like built_values()
         but following the function's scenario flags (cleared, set, tested)
         from its entry, around its loops and through the answers: so a menu
         whose items unlock one by one (m9082's questions for Arios, each
@@ -1288,7 +1357,9 @@ class _BranchGame:
         both outcomes of their tests are followed; a Call or Event makes
         every flag unknown. None if it can't be followed."""
         fl = self.flows[stem]
+        tracked = self.set_flags(stem, fn_entry)
         out = {}
+        at_show = []
         seen = set()
         # (statement, known flags, items built so far or None, result
         # registers, answer value pending until MenuEnd)
@@ -1299,39 +1370,45 @@ class _BranchGame:
                 continue
             seen.add(state)
             if len(seen) > FLAG_STATE_LIMIT:
-                return None
+                return None, None
             i, flags, items, regs, pend = state
             if i >= len(fl.ops) or i in fl.boundary:
                 continue
             op, c = fl.ops[i]
             fd = dict(flags)
-            if i == start:
+            if i == start and n_fixed is None:
                 items = ()
             if i == show:
-                if items is None:
-                    return None
-                for v, text in enumerate(items):
-                    out.setdefault(v, set()).add(text)
-                nexts = [(j, flags, None, (), v) for v in range(len(items)) for j in fl.succ(i, {})]
+                at_show.append(fd)
+                if n_fixed is not None:
+                    n = n_fixed
+                elif items is None:
+                    return None, None
+                else:
+                    n = len(items)
+                    for v, text in enumerate(items):
+                        out.setdefault(v, set()).add(text)
+                nexts = [(j, flags, None, (), v) for v in range(n) for j in fl.succ(i, {})]
                 stack.extend(nexts)
                 continue
             if items is not None:
                 if op == 'Menu' or (i in fl.menu_starts and i != start):
-                    return None
+                    return None, None
                 if op in ('Call', 'Event'):
-                    return None
+                    return None, None
                 if op == 'MenuCmd':
                     a = _int_args(c)
                     if a and a[0] == 1:
                         if len(a) < 3 or not isinstance(a[2], str):
-                            return None
+                            return None, None
                         items = items + (a[2].strip(' \u3000\x01').lstrip('\u2605').strip(' \u3000'),)
                         if len(items) > BUILD_LIMIT:
-                            return None
+                            return None, None
             if op in ('SetScenarioFlags', 'ClearScenarioFlags'):
                 a = tuple(_int_args(c))
                 if len(a) == 2 and all(isinstance(x, int) for x in a):
-                    fd[a] = op == 'SetScenarioFlags'
+                    if a in tracked:
+                        fd[a] = op == 'SetScenarioFlags'
                 else:
                     fd = {}
             elif op in ('Call', 'Event'):
@@ -1344,6 +1421,8 @@ class _BranchGame:
             elif op not in KEEPS_RESULT:
                 rd = {}
             test = _flag_test(c.args[0]) if op == 'Jc' and c.args else None
+            if test is not None and test[0] not in tracked:
+                test = None
             if test is not None:
                 flag, want = test
                 t = fl.labels.get(_const_value(c.args[1]))
@@ -1362,7 +1441,13 @@ class _BranchGame:
                 continue
             for j in fl.succ(i, dict(regs)):
                 stack.append((j, tuple(sorted(fd.items())), items, tuple(sorted(rd.items())), pend))
-        return out
+        if not at_show:
+            return None, None
+        states = []
+        for d in at_show:
+            if d not in states:
+                states.append(d)
+        return out, states
 
 def _display_index(answers):
     """Answer list position -> index among the answers the Choice row shows."""
@@ -1408,11 +1493,39 @@ def branch_tags(parsed):
             shown = {d for d in values.values() if d is not None}
             if len(shown) < 2:
                 continue
-            reach = {v: game.walk(stem, m['start'], m['show'], v) for v in values}
             fn_entry = max((e for e in fl.entry.values() if e < m['start']), default=None)
             if fn_entry is None:
                 continue
-            bypass = game.walk(stem, None, fn_entry, None, block=m['show'])
+            # Follow the function's scenario flags when they can be: from
+            # its entry for what's reached without the menu, and from the
+            # flags every showing of the menu agrees on for the answers.
+            # Follow the scenario flags the function sets or clears only
+            # when every showing of the menu knows them all (m9082 clears
+            # its question flags before the loop). The answers are then
+            # followed from each such state; a flag left unknown at the
+            # menu (t1370 sets one per partner but never clears them)
+            # would credit a line to every answer whose flag isn't tested
+            # before it.
+            tracked = game.set_flags(stem, fn_entry)
+            states = None
+            if tracked:
+                _, states = game.flag_walk(stem, fn_entry, m['start'], m['show'],
+                                           n_fixed=len(answers) if m['adds'] is None else None)
+                if states is not None and (len(states) > MENU_STATE_LIMIT
+                                           or any(set(s) != tracked for s in states)):
+                    states = None
+            reach = bypass = None
+            if states is not None:
+                reach = {}
+                for v in values:
+                    rs = [game.walk(stem, m['start'], m['show'], v, flags=s, tracked=tracked) for s in states]
+                    reach[v] = None if any(r is None for r in rs) else set().union(*rs)
+                bypass = game.walk(stem, None, fn_entry, None, block=m['show'], flags={}, tracked=tracked)
+                if bypass is None or any(r is None for r in reach.values()):
+                    reach = bypass = None   # too many paths: as without flags
+            if reach is None:
+                reach = {v: game.walk(stem, m['start'], m['show'], v) for v in values}
+                bypass = game.walk(stem, None, fn_entry, None, block=m['show'])
             for f, s in set().union(*reach.values()):
                 if (f, s) in bypass:
                     continue
