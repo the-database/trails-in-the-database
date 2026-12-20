@@ -242,6 +242,13 @@ CHOICE_NAMES = ('Choice', '選択肢')
 DEBUG_MENU_RE = re.compile(r'^a\d|debug')
 
 
+# The Mishelam hangouts (f4201) ask with OP_E0(2, good answer, eye target,
+# time limit, ..., eye answer kind, result var): YES is 1, NO 2, and where the
+# scene has an eye target, looking at it (the Move Eyes control) is 2 + kind.
+# The prompt shows YES / NO in both languages.
+COMMU_ANSWERS = {'en': ('YES', 'NO', 'Move Eyes'), 'jp': ('YES', 'NO', '視線を動かす')}
+
+
 def choice_html(answers):
     return '<div class="choices">' + ''.join(f'<div>{a}</div>' for a in answers) + '</div>'
 
@@ -813,6 +820,7 @@ def parse_script(path, chr_key_to_id):
         print(f'WARN: syntax error in {path}: {e}', file=sys.stderr)
         return [], {}
 
+    lang = os.path.basename(os.path.dirname(path))
     dialogues = []
     createchr_names = {}
     scene_idx = -1
@@ -882,6 +890,20 @@ def parse_script(path, chr_key_to_id):
                             BR_MENUS[id(menu_d)] = (menu_d, values, menu_d[2])
                             br_menus.append((node.name, len(bf.steps), var, values, menu_d))
                         bf.add(('show', var, menu_d))
+                    continue
+                if name == 'OP_E0' and len(call.args) >= 8 and _br_const(call.args[0]) == 2:
+                    eye, var = _br_const(call.args[6]), _br_const(call.args[7])
+                    labels = COMMU_ANSWERS['en' if lang == 'dat_en' else 'jp']
+                    answers, values = list(labels[:2]), [1, 2]
+                    if eye in (1, 2):
+                        answers.append(labels[2])
+                        values.append(2 + eye)
+                    menu_d = (scene_idx, None, answers, 'menu', '', None, [])
+                    dialogues.append(menu_d)
+                    BR_MENUS[id(menu_d)] = (menu_d, values, answers)
+                    var = var if isinstance(var, int) else None
+                    br_menus.append((node.name, len(bf.steps), var, values, menu_d))
+                    bf.add(('show', var, menu_d))
                     continue
                 if name == 'OP_27' and len(call.args) >= 2:
                     n_arg, id_arg = call.args[0], call.args[1]
