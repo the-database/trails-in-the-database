@@ -92,6 +92,30 @@ Furigana in the game text (`<R>base</Rreading>`) comes out as
 `<ruby>base<rt>reading</rt></ruby>` in the HTML columns and as the base text
 alone in the search columns.
 
+## Trails in the Sky FC / SC / the 3rd (games 1-3)
+
+```
+python sky-evo-unpack.py <folder with the Vita dumps and patch zips>
+python sky-pc-unpack.py
+python sky-evo-run.py fc     # -> skyfc.sql; also sc, 3rd
+```
+
+`sky-evo-unpack.py` unpacks the PS Vita Evolution scenario and msg files,
+Japanese and English-patched, from the decrypted dumps (`PCSG00488dec/`,
+`PCSG00489dec/`, `PCSG00490dec/`) and the English patch zips, and decompiles
+the Japanese scenarios with EDDecompiler. The output goes to
+`~/Documents/programming/Falcom/data/sky-evo/<fc|sc|3rd>/`.
+
+`sky-pc-unpack.py` does the same for the Steam scenarios, from the archives in
+`~/Documents/programming/books_raw/` (`ED6_DT01` for FC, `ED6_DT21` for SC and
+the 3rd, copied from the install folders), into `Falcom/data/sky-pc/`.
+
+`sky-evo-run.py` builds the full SQL from those two folders. It runs
+`sky-pc-align.py`, which lines the Steam script up with the Vita version, line
+for line; then `1-skyfc`, `2-skysc` or `3-sky3rd` in a temporary folder; then
+`sky-evo-add-choices.py` and `sky-evo-add-branches.py`. Speakers no script
+gives, and the test maps left out, are listed at the top of it.
+
 ## In-game books
 
 `kuro-extractbooks-database.py` (Daybreak I/II, Horizon, Sky 1st/2nd),

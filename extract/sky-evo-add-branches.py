@@ -7,7 +7,8 @@ The Choice rows come from sky-evo-add-choices.py, which spliced them into the
 live rows from the PS Vita Evolution scenario .bin files. This script needs the
 same .bin files (Japanese and English-patched) to find which .bin menus made
 each Choice row, plus the Japanese scenarios decompiled to Python for the
-control flow. To make those, copy the Japanese scenario .bin files into a
+control flow. sky-evo-unpack.py makes all of these from the Vita dumps and
+the English patch zips. By hand: copy the Japanese scenario .bin files into a
 folder and run EDDecompiler (github.com/AGraber/EDDecompiler) on it with its
 Decompiler/ folder and the PyLibs repo on PYTHONPATH:
 

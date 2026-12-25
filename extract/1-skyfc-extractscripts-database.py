@@ -1213,10 +1213,14 @@ def main():
                     else:
                         # if eng_chr_name != '' and jpn_chr_name == eng_chr_name and op_name == 'AnonymousTalk':
 
+                        # allbytes and the line are the English script's, so its SetChrName
+                        # positions apply; the names come from the same calls in the Japanese.
+                        chr_name_positions = setChrNamesEng if len(setChrNamesEng) == len(set_chr_names_jpn) \
+                            else set_chr_names_jpn
                         try:
                             jpn_chr_name = get_chr_name(op_name_jpn, fullEngLines[i], jpnLines, jpn_names,
                                                         jpn_name_strings, jpn_start_index, fname, allbytes,
-                                                        allbytes_main, set_chr_names_jpn, set_chr_names_jpn)
+                                                        allbytes_main, chr_name_positions, set_chr_names_jpn)
                             if '#' in jpn_chr_name:
                                 jpn_chr_name = convertName(eng_chr_name)
                         except ValueError:

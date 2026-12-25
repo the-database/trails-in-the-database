@@ -28,7 +28,8 @@ game_id = N order by fname, row) to stdout` output. Output: SQL that replaces
 the game's rows, with the English HTML cleaned by strip_trailers().
 
 JP_MSG_DIR / EN_MSG_DIR are the Vita msg/ folders (*.mbin) of the same
-archives, Japanese and English-patched (see strip_trailers).
+archives, Japanese and English-patched (see strip_trailers). sky-evo-unpack.py
+unpacks all four folders.
 
 usage: sky-evo-add-choices.py GAME LIVE.tsv JP_SCENARIO_DIR EN_SCENARIO_DIR JP_MSG_DIR EN_MSG_DIR OUT.sql
        [--exclude NAME ...]   (file names, prefix match, e.g. t0001)
