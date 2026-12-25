@@ -719,7 +719,7 @@ def br_name_counts(path):
             if not os.path.isdir(d):
                 continue
             for entry in os.listdir(d):
-                if entry.endswith('.py') and ' ' not in entry:
+                if entry.endswith('.py') and ' ' not in entry and not misplaced(d, entry):
                     with open(os.path.join(d, entry), encoding='utf-8') as f:
                         counts.update(BR_QUOTED_RE.findall(f.read()))
         BR_NAME_COUNTS[(root, lang)] = counts
@@ -1175,11 +1175,19 @@ def clean_text(parts, newline):
     return text.strip()
 
 
+def misplaced(d, entry):
+    """True for a map script lying among the talk scripts: talk/dat_en has an
+    older copy of scena/dat_en/t0000.py, whose lines would come out twice."""
+    kind_dir, lang = os.path.split(d)
+    root, kind = os.path.split(kind_dir)
+    return kind == 'talk' and os.path.exists(os.path.join(root, 'scena', lang, entry))
+
+
 def collect_files(*parts):
     """List .py files under SCRIPTS_ROOT/<parts...>, returning {stem: full_path}.
 
     Skips Windows-rename duplicates like 'm1310 (1).py' — their identifiers
-    contain spaces/parens and won't parse anyway.
+    contain spaces/parens and won't parse anyway. Also skips misplaced ones.
     """
     d = os.path.join(SCRIPTS_ROOT, *parts)
     if not os.path.isdir(d):
@@ -1190,6 +1198,7 @@ def collect_files(*parts):
         if entry.endswith('.py')
         and ' ' not in entry
         and entry[:-3] not in SKIP_STEMS
+        and not misplaced(d, entry)
     }
 
 
