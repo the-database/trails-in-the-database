@@ -607,7 +607,10 @@ def get_npc_index(allbytes_main, scena_num, func_num):
 # if allbytes is all bytes from an included scenario, then allbytes_main 
 # is allbytes from the scenario that included it
 def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_index,
-                 fname, allbytes, allbytes_main, set_chr_names, set_chr_names2):
+                 fname, allbytes, allbytes_main, set_chr_names, set_chr_names2, pos=None):
+    # pos: where the line is in allbytes. Searching for it finds the first of any that start the same.
+    if pos is None and op_name != 'NpcTalk':
+        pos = allbytes.index(full_lines)
     eng_chr_name = ''
 
     # print('get_chr_name', op_name, full_lines.decode(jpn_encode))
@@ -624,7 +627,6 @@ def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_ind
                 # find the nearest TalkBegin before this line
                 # print (full_lines)
                 # print('all', allbytes)
-                pos = allbytes.index(full_lines)
                 talkbegins = [m for m in re.finditer(rb'TalkBegin\((.+)\)', allbytes) if m.start() < pos]
 
                 funcs = [m for m in re.finditer(rb'def Function_(\d+)_', allbytes) if m.start() < pos]
@@ -687,8 +689,6 @@ def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_ind
     else:  # AnonymousTalk
         # setchrnames = [m for m in re.finditer(rb'SetChrName\((.+?)\)', allbytes[:allbytes.index(full_lines)])]
         # eng_chr_name = eval(setchrnames[-1].group(1).decode(jpn_encode))
-        pos = allbytes.index(full_lines)
-
         for i in range(len(set_chr_names)):
             if set_chr_names[i].start() > pos:
                 break
@@ -1009,7 +1009,7 @@ nameDictBase = {
     '青年の声'.encode(jpn_encode): b"Man's Voice",
     '軽そうな青年'.encode(jpn_encode): b'Insensitive Jerk',
     '男の声'.encode(jpn_encode): b"Man's Voice",
-    '娘の声'.encode(jpn_encode): {'default':b"Girl's Voice", 'u7000_1.py':b"Elder Girl's Voice"},
+    '娘の声'.encode(jpn_encode): {'default':b"Girl's Voice", 'u7000_1':b"Elder Girl's Voice"},
     '女性'.encode(jpn_encode): b'Woman',
     '軍装の青年'.encode(jpn_encode): b'Young Man in Uniform',
     '男性の声'.encode(jpn_encode): b"Man's Voice",
@@ -1022,8 +1022,8 @@ nameDictBase = {
     '妖しい声'.encode(jpn_encode): b'Mysterious Voice',
     'やかましい声'.encode(jpn_encode): b'Loud Voice',
     '汚らしい声'.encode(jpn_encode): b'Unpleasant Voice',
-    '少女の声'.encode(jpn_encode): {'default':b"Girl's Voice", 'u7000_1.py': b"Younger Girl's Voice"}, # u7000_1 - Younger Girl's Voice
-    '少女'.encode(jpn_encode): {'default':b'Girl', 'u7000_1.py': b"Younger Girl"}, # u7000_1 - Younger Girl
+    '少女の声'.encode(jpn_encode): {'default':b"Girl's Voice", 'u7000_1': b"Younger Girl's Voice"}, # u7000_1 - Younger Girl's Voice
+    '少女'.encode(jpn_encode): {'default':b'Girl', 'u7000_1': b"Younger Girl"}, # u7000_1 - Younger Girl
     '密やかな声'.encode(jpn_encode): b'Hushed Voice',
     'ハル'.encode(jpn_encode): b'Halle',
     'ハスキーな声'.encode(jpn_encode): b'Husky Voice',
@@ -1063,6 +1063,11 @@ nameDictBase = {
     '守護騎士セルナート'.encode(jpn_encode): b'Ein Selnate',
     '正騎士ルフィナ'.encode(jpn_encode): b'Rufina',
     '殲滅天使レン'.encode(jpn_encode): b'Renne',
+    '黒髪の少年'.encode(jpn_encode): b'Black-Haired Boy',
+    '見覚えのある男性'.encode(jpn_encode): b'Familiar Man',
+    '見覚えのある女性'.encode(jpn_encode): b'Familiar Woman',
+    '剣帝レーヴェ'.encode(jpn_encode): b'Loewe',
+    '赤ん坊'.encode(jpn_encode): b'Baby',
 
     # fix failures
     '貴族娘'.encode(jpn_encode): b'Young Noblewoman',
@@ -1201,6 +1206,15 @@ def setupNameDict():
         except FileNotFoundError:
             # print("NO!!!!",fname)
             pass
+
+    # Names set with SetChrName, where the two scripts set as many
+    for fname in sorted(os.listdir(psp_jpn_path)):
+        if fname.endswith('.py') and os.path.exists(psp_eng_path + fname):
+            with open(psp_jpn_path + fname, 'rb') as f, open(psp_eng_path + fname, 'rb') as g:
+                jpn_set, eng_set = [re.findall(rb'SetChrName\("(.+?)"\)', x.read()) for x in (f, g)]
+            if len(jpn_set) == len(eng_set):
+                for jpn_name, eng_name in zip(jpn_set, eng_set):
+                    nameDict.setdefault(jpn_name, eng_name)
 
     for key in nameDictBase:
         nameDict[key] = nameDictBase[key]
@@ -1699,7 +1713,7 @@ def main():
                     else:
                         jpn_chr_name = get_chr_name(op_name, temp_full_jpn_line, jpn_lines, jpn_names,
                                                     jpn_name_strings, jpn_start_index, fname, alljpnbytes, alljpnbytes_main,
-                                                    setChrNamesJpn, setChrNamesJpn)
+                                                    setChrNamesJpn, setChrNamesJpn, temp_full_jpn_line_m.start())
                         # print('jpn_chr_name', jpn_chr_name)
                         eng_chr_name = convertName(jpn_chr_name, fname)
 

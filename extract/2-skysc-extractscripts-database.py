@@ -540,7 +540,10 @@ def get_npc_index(allbytes_main, scena_num, func_num):
 # if allbytes is all bytes from an included scenario, then allbytes_main 
 # is allbytes from the scenario that included it
 def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_index,
-                 fname, allbytes, allbytes_main, set_chr_names, set_chr_names2):
+                 fname, allbytes, allbytes_main, set_chr_names, set_chr_names2, pos=None):
+    # pos: where the line is in allbytes. Searching for it finds the first of any that start the same.
+    if pos is None and op_name != 'NpcTalk':
+        pos = allbytes.index(full_lines)
     eng_chr_name = ''
 
     if op_name == 'ChrTalk':
@@ -552,7 +555,6 @@ def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_ind
                 # find the nearest TalkBegin before this line
                 # print (full_lines)
                 # print('all', allbytes)
-                pos = allbytes.index(full_lines)
                 talkbegins = [m for m in re.finditer(rb'TalkBegin\((.+)\)', allbytes) if m.start() < pos]
 
                 funcs = [m for m in re.finditer(rb'def Function_(\d+)_', allbytes) if m.start() < pos]
@@ -609,8 +611,6 @@ def get_chr_name(op_name, full_lines, lines, names, name_strings, name_start_ind
     else:  # AnonymousTalk
         # setchrnames = [m for m in re.finditer(rb'SetChrName\((.+?)\)', allbytes[:allbytes.index(full_lines)])]
         # eng_chr_name = eval(setchrnames[-1].group(1).decode(jpn_encode))
-        pos = allbytes.index(full_lines)
-
         for i in range(len(set_chr_names)):
             if set_chr_names[i].start() > pos:
                 break
@@ -1410,10 +1410,15 @@ def main():
                                                     setChrNamesEng, setChrNamesEng)
                         jpn_chr_name = convertName(eng_chr_name)
 
-                        if eng_chr_name != '' and jpn_chr_name == eng_chr_name and op_name == 'AnonymousTalk':
-                            jpn_chr_name = get_chr_name(op_name, full_jpn_lines[i], None, None, None, None, fname,
-                                                        alljpnbytes, alljpnbytes,
-                                                        set_chr_names_jpn, set_chr_names_jpn)
+                        # the name the Japanese script sets just before this message
+                        jpn_line = next((m for ref in re.finditer(rb'OP_EC\((.+?)\)', alljpnbytes)
+                                         if int(ref.group(1), 16) == i
+                                         for m in temp_full_jpn_lines if m.start() > ref.start()), None)
+                        if eng_chr_name != '' and op_name == 'AnonymousTalk' and jpn_line \
+                                and jpn_line.group(1) == b'AnonymousTalk':
+                            set_names = [m.group(1) for m in set_chr_names_jpn if m.start() < jpn_line.start()]
+                            if set_names and re.fullmatch(rb'"[^"]+"', set_names[-1]):
+                                jpn_chr_name = set_names[-1][1:-1].decode(jpn_encode)
                             print('jpn_chr_name RESULT', jpn_chr_name, jpn_search_text)
 
                     displaytbl.append(
